@@ -28,3 +28,7 @@
 ## Flannel 子网文件
 
 [端到端测试](tests/e2e.k)逐字节核对双栈文件，覆盖 IPv6 压缩、IPv4 /30、写入失败和非法子网回滚。[模型](verification/model.k)另枚举 1536 组字段，核对成功编码与失败保留。详见[有界结果](verification/README.md)。
+
+## k-ipam
+
+[纯 K 测试](tests/e2e.k)校验真实文件读写、路由输出、重复分配、地址耗尽、接口隔离、锁冲突、逐字节截断、释放及复用。[有限域模型](verification/model.k)增加 2592 条四步历史，逐步核对两个所有者的租约、状态与响应。[验证结果](verification/README.md)记录两个上界和源代码反例。
