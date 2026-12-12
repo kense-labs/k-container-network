@@ -3,6 +3,7 @@ import net;
 import std;
 import container_network from "..";
 fn main() {
+    flannel_checks();
     ipam_checks();
     subnet_checks();
     gateway_checks();
@@ -302,4 +303,43 @@ fn ipam_checks() {
     assert(container_network::ipam_spec(request, spec) && spec.capacity == 1);
     var invalid = str("{\"name\":\"../x\",\"cniVersion\":\"1.0.0\",\"ipam\":{\"type\":\"k-ipam\",\"ranges\":[[{\"subnet\":\"10.0.0.0/24\"}]]}}");
     assert(!container_network::ipam_spec(invalid, spec) && spec.name[..] == "demo");
+}
+fn flannel_checks() {
+    let request = """
+    {"name":"cbr0","type":"k-flannel","cniVersion":"1.0.0","delegate":{"forceAddress":true,"hairpinMode":true,"isDefaultGateway":true}}
+    """;
+    var plan = container_network::FlannelPlan { .. };
+    assert(container_network::flannel_input(request, "ADD", plan) && plan.flags == 15);
+    plan.sandbox = "/run/netns/test";
+    let subnet = "FLANNEL_NETWORK=10.42.0.0/16\nFLANNEL_SUBNET=10.42.1.1/24\nFLANNEL_MTU=1450\nFLANNEL_IPMASQ=true\n";
+    assert(container_network::flannel_ranges(subnet, plan.ranges));
+    assert(!container_network::flannel_ranges(str(subnet, "FLANNEL_MTU=1420\n"), plan.ranges) && plan.ranges.mtu == 1450);
+    var record = str(""); assert(container_network::flannel_record(plan, "abc", "eth0", record));
+    var prior = container_network::FlannelPlan { name: "saved", .. };
+    for n in record.len {
+        assert(!container_network::flannel_restore(record[..n], "cbr0", "abc", "eth0", prior) && prior.name[..] == "saved");
+    }
+    assert(container_network::flannel_restore(record, "cbr0", "abc", "eth0", prior) && prior.flags == 15 && prior.sandbox[..] == "/run/netns/test");
+    var data = str("");
+    assert(container_network::bridge_config(prior, data));
+    let want = """
+    {"cniVersion":"1.0.0","type":"bridge","name":"cbr0","bridge":"cni0","mtu":1450,"ipMasq":false,"isGateway":true,"isDefaultGateway":true,"hairpinMode":true,"forceAddress":true,"ipam":{"type":"k-ipam","ranges":[[{"subnet":"10.42.1.0/24"}]],"routes":[{"dst":"10.42.0.0/16"}]}}
+    """;
+    assert(data[..] == want);
+    let invalid = ["\"type\":\"other\"", "\"bridge\":\"../bad\"", "\"name\":\"n\"", "\"hairpinMode\":1", "\"ipam\":{}", "\"forceAddress\":true,\"forceAddress\":false"];
+    for field in invalid {
+        var doc = str("{\"name\":\"cbr0\",\"type\":\"k-flannel\",\"cniVersion\":\"1.0.0\",\"delegate\":{", field, "}}");
+        assert(!container_network::flannel_input(doc, "ADD", plan) && plan.flags == 15);
+        assert(container_network::flannel_input(doc, "DEL", prior) && prior.name[..] == "cbr0");
+    }
+    let result = """
+    {"cniVersion":"1.0.0","interfaces":[{"name":"eth0","sandbox":"/run/netns/test"}],"ips":[{"interface":0,"address":"10.42.1.2/24","gateway":"10.42.1.1"}]}
+    """;
+    let check = str("{\"prevResult\":", result, "}");
+    assert(!container_network::bridge_check(plan, check, "/bad", "eth0", data) && data[..] == want);
+    assert(container_network::bridge_check(plan, check, "/run/netns/test", "eth0", data));
+    assert(data[..] == str(want[..want.len - 1], ",\"prevResult\":", result, "}"));
+    assert(!container_network::bridge_address("10.42.1.0/24", "10.42.1.1/24", "10.42.1.1"));
+    assert(!container_network::bridge_address("10.42.1.0/24", "10.42.1.255/24", "10.42.1.1"));
+    assert(!container_network::bridge_address("fd00::/64", "fd00::2/64", "fd00::3"));
 }

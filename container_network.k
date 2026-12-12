@@ -6,8 +6,10 @@ import binary;
 import json;
 import .internal.network_val;
 import .internal.cni_ip;
+import .internal.cni_dotenv;
 struct Attachment { index: i64 = -1, ipv4: u8[..64] = "", ipv6: u8[..64] = "", gateway4: u8[..64] = "", gateway6: u8[..64] = "" }
 fn network_diagnostic(rc: i64) -> const u8[:] {
+    if rc >= 33 && rc <= 39 { let errors = ["invalid flannel request", "attachment already recorded", "attachment record invalid", "bridge invocation failed", "bridge timeout or output limit", "bridge response invalid", "attachment file failure"]; return errors[rc - 33]; }
     if rc >= 27 && rc <= 32 { let errors = ["invalid IPAM request", "lease state or scope mismatch", "lease missing", "pool exhausted", "lease storage failure", "lease lock unavailable"]; return errors[rc - 27]; }
     if rc == 25 { return "invalid subnet file"; } if rc == 26 { return "subnet file write failed"; }
     if rc == 14 { return "uncertain kernel response"; } if rc == 15 { return "invalid kernel request"; }
@@ -1124,4 +1126,193 @@ fn ipam_run(root: const u8[:], body: u8[:], cmd: const u8[:], id: const u8[:], i
     }
     reply.clear(); reply.append(result);
     return 0;
+}
+
+// CNI meta-plugin for the K3s bridge profile. Only the bridge and K IPAM
+// destinations are supported. Configuration never selects an executable path.
+struct FlannelPlan {
+    name:    u8[..128] = "", bridge: u8[..15] = "cni0", flags: i64 = 1,
+    sandbox: u8[..512] = "", ranges: SubnetFile = SubnetFile { .. },
+}
+fn flannel_input(body: u8[:], cmd: const u8[:], out: FlannelPlan&) -> bool {
+    if body.len == 0 || body.len > 65536 || (cmd != "ADD" && cmd != "DEL" && cmd != "CHECK") { return false; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(body, nodes, decoded);
+    if err.len != 0 || !unique_object(root) || value(root, "cniVersion") != "1.0.0" || value(root, "type") != "k-flannel" { return false; }
+    let name = value(root, "name"); if !safe_part(name, 128) { return false; }
+    var next = FlannelPlan { name: name, .. };
+    // DEL and CHECK consume the original plan even if current options changed.
+    if cmd != "ADD" { out = next; return true; }
+    if json::member(root, "subnetFile") || json::member(root, "dataDir") || json::member(root, "prevResult") { return false; }
+    let ipam = json::member(root, "ipam");
+    if ipam {
+        if !unique_object(ipam) || value(ipam, "type") != "k-ipam" { return false; }
+        let entry = ipam.first;
+        guard entry else { return false; }
+        if entry.next { return false; }
+    }
+    let delegate = json::member(root, "delegate");
+    if delegate {
+        if !unique_object(delegate) { return false; }
+        var item = delegate.first;
+        while item {
+            if item.key == "bridge" {
+                let br = value(delegate, "bridge");
+                if !safe_part(br, 15) { return false; }
+                next.bridge = br;
+            } else if item.key == "type" {
+                if value(delegate, "type") != "bridge" { return false; }
+            } else {
+                let yes, ok = json::as_bool(item);
+                if !ok { return false; }
+                if item.key == "isGateway" { if !yes { next.flags -= 1; } }
+                else if item.key == "isDefaultGateway" { if yes { next.flags += 2; } }
+                else if item.key == "hairpinMode" { if yes { next.flags += 4; } }
+                else if item.key == "forceAddress" { if yes { next.flags += 8; } }
+                else { return false; }
+            }
+            item .= item.next;
+        }
+    }
+    out = next; return true;
+}
+fn flannel_ranges(text: const u8[:], out: SubnetFile&) -> bool {
+    var cfg = cni_dotenv::Config { .. }; var err = cni_dotenv::Error { .. };
+    if cni_dotenv::replace_env(cfg, text, err) != 0 { return false; }
+    return decode_subnets(cni_dotenv::lookup(cfg, "FLANNEL_NETWORK"), cni_dotenv::lookup(cfg, "FLANNEL_SUBNET"),
+        cni_dotenv::lookup(cfg, "FLANNEL_IPV6_NETWORK"), cni_dotenv::lookup(cfg, "FLANNEL_IPV6_SUBNET"),
+        cni_dotenv::lookup(cfg, "FLANNEL_MTU"), cni_dotenv::lookup(cfg, "FLANNEL_IPMASQ"), out) == 0;
+}
+fn valid_flannel(plan: const FlannelPlan&, text: u8[>..]&) -> bool {
+    if !safe_part(plan.name, 128) || !safe_part(plan.bridge, 15) || plan.flags < 0 || plan.flags > 15 { return false; }
+    return encode_subnets(plan.ranges, text) == 0;
+}
+fn valid_sandbox(ns: const u8[:]) -> bool {
+    return ns.len > 1 && ns.len <= 512 && ns[0] == 47 && !contains(ns, 0) && !contains(ns, 10) && !contains(ns, 13);
+}
+fn flannel_record(plan: const FlannelPlan&, id: const u8[:], iface: const u8[:], out: u8[>..]&) -> bool {
+    if !safe_part(id, 128) || !safe_part(iface, 15) || !valid_sandbox(plan.sandbox) { return false; }
+    var text = str(""); if !valid_flannel(plan, text) { return false; }
+    out.clear();
+    format(out, "KFL1 ", plan.name, " ", id, " ", iface, " ", plan.bridge, " ", plan.flags, "\n", plan.sandbox, "\n", text);
+    return true;
+}
+fn flannel_restore(data: const u8[:], name: const u8[:], id: const u8[:], iface: const u8[:], out: FlannelPlan&) -> bool {
+    let head, tail, has = split_once(data, 10);
+    let ns, body, complete = split_once(tail, 10);
+    if !complete || !valid_sandbox(ns) { return false; }
+    let tag = str("KFL1 ", name, " ", id, " ", iface, " ");
+    if !has || !starts_with(head, tag) || !safe_part(name, 128) { return false; }
+    let bridge, raw, pair = split_once(head[tag.len..], 32);
+    let flags, ok = parse_int(raw);
+    if !pair || !ok || !safe_part(bridge, 15) { return false; }
+    var next = FlannelPlan { name: name, bridge: bridge, flags: flags, sandbox: ns, .. };
+    var canonical = str("");
+    if !flannel_ranges(body, next.ranges) || !flannel_record(next, id, iface, canonical) || data != canonical[..] { return false; }
+    out = next; return true;
+}
+fn bridge_config(plan: const FlannelPlan&, out: u8[>..]&) -> bool {
+    var text = str("");
+    if !valid_flannel(plan, text) { return false; }
+    let s = plan.ranges;
+    var data = str("{\"cniVersion\":\"1.0.0\",\"type\":\"bridge\",\"name\":\"", plan.name, "\",\"bridge\":\"", plan.bridge, "\",\"mtu\":", s.mtu);
+    format(data, ",\"ipMasq\":", if s.ipmasq { "false" } else { "true" });
+    let keys = ["isGateway", "isDefaultGateway", "hairpinMode", "forceAddress"];
+    for i in 4 {
+        format(data, ",\"", keys[i], "\":", if (plan.flags & (1 << i)) != 0 { "true" } else { "false" });
+    }
+    data.append(",\"ipam\":{\"type\":\"k-ipam\",\"ranges\":[");
+    if s.subnet4.len > 0 { format(data, "[{\"subnet\":\"", s.subnet4, "\"}]"); }
+    if s.subnet4.len > 0 && s.subnet6.len > 0 { data.push(44); }
+    if s.subnet6.len > 0 { format(data, "[{\"subnet\":\"", s.subnet6, "\"}]"); }
+    data.append("],\"routes\":[");
+    if s.network4.len > 0 { format(data, "{\"dst\":\"", s.network4, "\"}"); }
+    if s.network4.len > 0 && s.network6.len > 0 { data.push(44); }
+    if s.network6.len > 0 { format(data, "{\"dst\":\"", s.network6, "\"}"); }
+    data.append("]}}");
+    out.clear(); out.append(data); return true;
+}
+fn bridge_address(subnet: const u8[:], addr: const u8[:], gateway: const u8[:]) -> bool {
+    if subnet.len == 0 { return addr.len == 0 && gateway.len == 0; }
+    var p = Prefix { .. };
+    if !prefix(subnet, p) { return false; }
+    let host, mask, has = split_once(addr, 47);
+    var bytes: u8[16] = [0; 16];
+    let n = cni_ip::parse(host, bytes);
+    if !has || mask != str(p.bits) || !usable(p, bytes, n) { return false; }
+    var gw: u8[16] = [0; 16];
+    if cni_ip::parse(gateway, gw) != n { return false; }
+    p.bytes[n - 1] |= 1;
+    return gw[..n] == p.bytes[..n] && bytes[..n] != gw[..n];
+}
+fn bridge_result(plan: const FlannelPlan&, result: const u8[:], ns: const u8[:], iface: const u8[:]) -> bool {
+    var a = Attachment { .. };
+    return ns == plan.sandbox[..] && connect_network(result, ns, iface, a) == 0 && bridge_address(plan.ranges.subnet4, a.ipv4, a.gateway4) && bridge_address(plan.ranges.subnet6, a.ipv6, a.gateway6);
+}
+fn bridge_check(plan: const FlannelPlan&, body: const u8[:], ns: const u8[:], iface: const u8[:], out: u8[>..]&) -> bool {
+    var r = json::reader(body); var prev = str("");
+    json::each_member(r) { key =>
+        let start = r.pos; json::skip(r);
+        if key == "prevResult" { prev.append(body[start..r.pos]); }
+    };
+    if !json::finish(r) || !bridge_result(plan, prev, ns, iface) { return false; }
+    var data = str("");
+    if !bridge_config(plan, data) { return false; }
+    out.clear(); out.append(data[..data.len - 1]); format(out, ",\"prevResult\":", prev, "}");
+    return true;
+}
+fn bridge_call(data: const u8[:], reply: u8[>..]&) -> i64 {
+    let child = proc_spawn_ex("/opt/cni/bin/bridge\0\0", "", "", true, data, true, false);
+    if child <= 0 { return 36; }
+    defer proc_close(child);
+    var result = str(""); let until = clock_ns() + 15000000000;
+    loop {
+        let flags = proc_poll(child, 25);
+        for i in 8 { if proc_read_out(child, result, 8192) <= 0 { break; } }
+        if flags < 0 || clock_ns() >= until || result.len > 1048576 {
+            proc_kill(child, 9); proc_wait(child); return 37;
+        }
+        if (flags & 4) != 0 { break; }
+    }
+    while result.len <= 1048576 && proc_read_out(child, result, 8192) > 0 {}
+    let status = proc_wait(child);
+    if result.len > 1048576 { return 37; }
+    if status != 0 { write_stderr(result); return 36; }
+    reply.clear(); reply.append(result); return 0;
+}
+fn flannel_run(body: u8[:], reply: u8[>..]&) -> i64 {
+    var cmd = str(""); var id = str(""); var iface = str(""); var ns = str("");
+    env("CNI_COMMAND", cmd); env("CNI_CONTAINERID", id); env("CNI_IFNAME", iface); env("CNI_NETNS", ns);
+    var plan = FlannelPlan { .. };
+    if !flannel_input(body, cmd, plan) || !safe_part(id, 128) || !safe_part(iface, 15) { return 33; }
+    if (cmd[..] != "DEL" || ns.len != 0) && !valid_sandbox(ns) { return 33; }
+    let root = "/var/lib/cni/k-flannel";
+    let dir = str(root, "/", plan.name);
+    if stat_kind(root, false) != 2 || !make_dir(dir) || stat_kind(dir, false) != 2 { return 39; }
+    let path = str(dir, "/", id, "@", iface);
+    let lock = str(path, ".lock");
+    if !symlink(str("pid-", getpid()), lock) { return 32; }
+    defer delete_file(lock);
+    let kind = stat_kind(path, false);
+    var record = str(""); var request = str(""); var result = str("");
+    if cmd[..] == "ADD" {
+        if kind != 0 { return 34; }
+        plan.sandbox = ns[..];
+        let file = "/run/flannel/subnet.env"; var text = str("");
+        if stat_kind(file, false) != 1 || stat_size(file, false) > 65536 || !read_file(file, text) || !flannel_ranges(text, plan.ranges) { return 25; }
+        if !flannel_record(plan, id, iface, record) || !bridge_config(plan, request) { return 33; }
+        if !write_file_atomic(path, record) { return 39; }
+    } else {
+        if kind == 0 && cmd[..] == "DEL" { reply.clear(); return 0; }
+        if kind != 1 || stat_size(path, false) > 1024 || !read_file(path, record) || !flannel_restore(record, plan.name, id, iface, plan) { return 35; }
+        if ns.len != 0 && ns[..] != plan.sandbox[..] { return 35; }
+        if cmd[..] == "CHECK" {
+            if !bridge_check(plan, body, ns, iface, request) { return 38; }
+        } else if !bridge_config(plan, request) { return 35; }
+    }
+    let status = bridge_call(request, result);
+    if status != 0 { return status; }
+    if cmd[..] == "DEL" && !delete_file(path) { return 39; }
+    if cmd[..] == "ADD" && !bridge_result(plan, result, ns, iface) { return 38; }
+    reply.clear(); reply.append(result); return 0;
 }

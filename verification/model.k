@@ -321,4 +321,30 @@ fn recovery_cases() {
             law(index, expected, actual, post); index += 1;
         }
     }
+    // Construct wire records independently, including mismatched attachment identities.
+    for flags in 16 { for families in 3 { for masq in 2 { for fault in 8 {
+        var text = str("KFL1 cbr0 abc eth0 cni0 ", flags, "\n/run/netns/demo\n");
+        if families != 1 { text.append("FLANNEL_NETWORK=10.42.0.0/16\nFLANNEL_SUBNET=10.42.1.1/24\n"); }
+        if families != 0 { text.append("FLANNEL_IPV6_NETWORK=fd42::/48\nFLANNEL_IPV6_SUBNET=fd42:0:0:2::1/64\n"); }
+        format(text, "FLANNEL_MTU=1450\nFLANNEL_IPMASQ=", if masq == 0 { "false" } else { "true" }, "\n");
+        if fault == 4 { text.push(10); }
+        if fault == 5 { text[0] = 88; }
+        if fault == 6 { text[find(text, "/run/")] = 46; }
+        if fault == 7 { text.append("FLANNEL_MTU=1451\n"); }
+        var plan = container_network::FlannelPlan { name: "prior", flags: 99, .. };
+        let ok = container_network::flannel_restore(text, if fault == 1 { "other" } else { "cbr0" }, if fault == 2 { "replacement" } else { "abc" }, if fault == 3 { "eth1" } else { "eth0" }, plan);
+        var post = plan.name[..] == "prior" && plan.flags == 99;
+        if ok {
+            var wire = str("");
+            post = plan.flags == flags && plan.sandbox[..] == "/run/netns/demo" && container_network::bridge_config(plan, wire);
+            let fields = ["isGateway", "isDefaultGateway", "hairpinMode", "forceAddress"];
+            for j in 4 {
+                let expected = if ((flags >> j) & 1) == 1 { "true" } else { "false" };
+                if find(wire, str("\"", fields[j], "\":", expected)) < 0 { post = false; }
+            }
+            if find(wire, if masq == 0 { "\"ipMasq\":true" } else { "\"ipMasq\":false" }) < 0 { post = false; }
+            if (find(wire, "10.42.1.0/24") >= 0) != (families != 1) || (find(wire, "fd42:0:0:2::/64") >= 0) != (families != 0) { post = false; }
+        }
+        law(index, fault == 0, ok, post); index += 1;
+    } } } }
 }
