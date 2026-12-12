@@ -63,6 +63,7 @@ fn main() {
     receipt_cases();
     overlay_cases();
     dual_cases();
+    recovery_cases();
 }
 fn node(name: const u8[:], uid: const u8[:], subnet: const u8[:], via: const u8[:], backend: const u8[:]) -> u8[>..] {
     return str("{\"kind\":\"Node\",\"apiVersion\":\"v1\",\"metadata\":{\"name\":\"", name, "\",\"uid\":\"", uid, "\",\"resourceVersion\":\"rv-b\",\"annotations\":{\"flannel.alpha.coreos.com/kube-subnet-manager\":\"true\",\"flannel.alpha.coreos.com/backend-type\":\"", backend, "\",\"flannel.alpha.coreos.com/public-ip\":\"", via, "\"}},\"spec\":{\"podCIDR\":\"", subnet, "\"}}");
@@ -203,4 +204,62 @@ fn dual_cases() {
         law(index, i < 4, rc == 10, rc == (if i < 4 { 10 } else { 15 }) && state.count == 1 && state.steps[0] == 3 && state.sequence == 0 && !state.uncertain && state.peers[0].lease.node[..] == "two");
         index += 1;
     } }
+}
+
+fn recovery_cases() {
+    var index = 3992;
+    let local4 = container_network::Vtep { container_network::Lease { "one", "10.42.1.0/24", "192.0.2.1" }, [2, 0, 0, 0, 0, 1] };
+    let local6 = container_network::Vtep { container_network::Lease { "one", "fd42:1::/64", "fd00::1" }, [2, 0, 0, 0, 6, 1] };
+    let peer4 = container_network::Vtep { container_network::Lease { "two", "10.42.2.0/24", "192.0.2.2" }, [2, 0, 0, 0, 0, 2] };
+    let peer6 = container_network::Vtep { container_network::Lease { "two", "fd42:2::/64", "fd00::2" }, [2, 0, 0, 0, 6, 2] };
+    for v6 in [false, true] {
+        let cfg = container_network::Overlay { parent: 2, device: 101, owner: "alpha", cluster: if v6 { "fd42::/16" } else { "10.42.0.0/16" }, link: if v6 { "fd00::/64" } else { "192.0.2.0/24" }, local: if v6 { local6 } else { local4 }, .. };
+        let peer = if v6 { peer6 } else { peer4 };
+        var link = str("");
+        assert(container_network::overlay_message(cfg, peer, 0, true, 1, link));
+        for flags in 256 {
+            var other = cfg;
+            if (flags & 1) != 0 { other.owner = "bravo"; }
+            if (flags & 2) != 0 { other.device = 102; }
+            if (flags & 4) != 0 { other.parent = 4; }
+            if (flags & 8) != 0 { other.mtu = 1430; }
+            if (flags & 16) != 0 { other.port = 4789; }
+            if (flags & 32) != 0 { other.local.mac[5] = 7; }
+            if (flags & 64) != 0 { other.local.lease.via = if v6 { "fd00::3" } else { "192.0.2.3" }; }
+            var msg = str("");
+            assert(container_network::overlay_message(other, peer, 0, true, 2, msg));
+            if (flags & 128) != 0 { msg[24] = 0; }
+            let ok = container_network::matches_entry(0, link, msg);
+            law(index, flags == 0, ok, link[8] == 1 && msg[8] == 2 && cfg.owner[..] == "alpha");
+            index += 1;
+        }
+        for op in 1..5 {
+            var want = str("");
+            assert(container_network::overlay_message(cfg, peer, op, true, 1, want));
+            for flags in 32 {
+                var msg = str(want);
+                if (flags & 1) != 0 { msg[4] ^= 1; }
+                if (flags & 2) != 0 { msg[0] ^= 1; }
+                if (flags & 4) != 0 { msg[16] ^= 1; }
+                if (flags & 8) != 0 { msg[if op == 1 { 28 } else { 32 }] ^= 1; }
+                if (flags & 16) != 0 { msg[if op == 4 { msg.len - 4 } else { 20 }] ^= 1; }
+                law(index, flags == 0, container_network::matches_entry(op, want, msg), want[0] == want.len && want[8] == 1);
+                index += 1;
+            }
+        }
+    }
+    for flags in 128 {
+        let done = (flags & 1) != 0;
+        var msg = str("\x14\x00\x00\x00\x03\x00\x02\x00\x05\x00\x00\x00\x12\x00\x00\x00\x00\x00\x00\x00");
+        if !done { msg[0] = 32; msg[4] = 16; msg.append("\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"); }
+        if (flags & 2) != 0 { msg[0] ^= 1; }
+        if (flags & 4) != 0 { msg[4] = 2; }
+        if (flags & 8) != 0 { msg[6] = 0; }
+        if (flags & 16) != 0 { msg[6] |= 16; }
+        if (flags & 32) != 0 { msg[8] = 4; }
+        if (flags & 64) != 0 { if done { msg[16] = 1; } else { msg[4] = 28; } }
+        let rc = container_network::dump_frame(msg, 5, 16);
+        law(index, flags < 2, rc != 14, rc == (if flags == 0 { 1 } else if flags == 1 { 0 } else { 14 }));
+        index += 1;
+    }
 }

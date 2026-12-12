@@ -7,6 +7,7 @@ fn main() {
     kernel_checks();
     vxlan_checks();
     dual_checks();
+    recovery_checks();
     let doc = """
     {"cniVersion":"1.0.0","interfaces":[{"name":"cni0"},{"name":"eth0","sandbox":"/run/netns/a"},{"name":"eth0","sandbox":"/run/netns/b"}],
     "ips":[{"interface":2,"address":"10.42.1.2/24"},{"interface":1,"address":"fd00::2/64","gateway":"fd00::1"},{"interface":1,"address":"10.42.0.2/24","gateway":"10.42.0.1"}]}
@@ -192,4 +193,49 @@ fn dual_checks() {
     var t = container_network::Tunnel { stage: 2, spec: container_network::Overlay { local: local, cluster: "fd42::/16", link: "fd00::/64", parent: 2, device: 102, mtu: 1430, .. }, .. };
     assert(container_network::sync_tunnel(1, 100, four, t) == 8 && t.committed == 0 && t.sequence == 0);
     assert(container_network::sync_tunnel(1, 100, six, t) == 0 && t.committed == 1 && t.sequence == 0);
+}
+
+fn recovery_checks() {
+    let local = container_network::Vtep { container_network::Lease { "me", "10.42.1.0/24", "192.0.2.1" }, [2, 0, 0, 0, 0, 1] };
+    let cfg = container_network::Overlay { parent: 2, device: 101, owner: "alpha", cluster: "10.42.0.0/16", link: "192.0.2.0/24", local: local, .. };
+    var prior = container_network::RouteStream { vni: 1, local_ready: true, count: 1, .. };
+    prior.nodes[0] = container_network::RouteNode { local.lease, "uid", true, local.mac };
+    prior.table = container_network::GatewayTable { serial: 1, cluster: cfg.cluster, link: cfg.link, local: local.lease, .. };
+    var link = str("");
+    assert(container_network::overlay_message(cfg, local, 0, true, 1, link));
+    link[6] = 2; link[7] = 0;
+    assert(container_network::matches_entry(0, link, link));
+    for i in link.len { assert(!container_network::matches_entry(0, link, link[..i])); }
+    var duplicate = str(link);
+    container_network::attribute(duplicate, 20, "kense:alpha\x00");
+    duplicate[0] = duplicate.len as u8;
+    assert(!container_network::matches_entry(0, link, duplicate));
+    var unlabeled = cfg; unlabeled.owner = "";
+    var blocked = container_network::Tunnel { .. };
+    assert(container_network::recover_tunnel(1, 100, unlabeled, prior, blocked) == 15);
+    let listener = net::listen_tcp("127.0.0.1", 0);
+    assert(listener > 0); defer net::close(listener);
+    for i in 6 {
+        let fd = net::connect_tcp("127.0.0.1", net::local_port(listener), 500);
+        let peer = net::accept(listener, 500);
+        assert(fd > 0 && peer > 0); defer net::close(fd); defer net::close(peer);
+        let end = "\x14\x00\x00\x00\x03\x00\x02\x00\x01\x00\x00\x00\x33\x00\x00\x00\x00\x00\x00\x00";
+        var packet = str(link, end);
+        if i == 0 { packet[8] = 7; }
+        if i == 1 { packet[6] = 18; }
+        if i == 2 { packet = str(link, link, end); }
+        if i == 3 { packet = str(end); }
+        if i == 4 { packet = str(link); }
+        if i == 5 { packet = str(link, end, end); }
+        assert(net::write_all(peer, packet));
+        var out = container_network::Tunnel { .. };
+        let result = container_network::recover_tunnel(fd, 100, cfg, prior, out);
+        assert(result == (if i == 2 || i == 3 { 20 } else { 14 }));
+        assert(out.stage == 0 && out.sequence == 0 && out.count == 0 && out.spec.owner.len == 0);
+        var wire = str("");
+        assert(net::set_timeout(peer, 500, 500));
+        while wire.len < 32 { assert(net::read(peer, wire, 64) > 0); }
+        assert(wire.len == 32 && wire[4] == 18 && wire[6] == 1 && wire[7] == 3 && wire[8] == 1);
+        assert(net::poll_read(peer, 10) == 0);
+    }
 }

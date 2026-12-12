@@ -19,3 +19,8 @@
 
 - tests/e2e.k 验证同一个节点的两套子网及 MAC 地址，缺失 IPv6 注解不得借用 IPv4 注解，错误 VNI 保留旧快照，错误地址族不写入隧道。
 - [双栈实测](https://github.com/kense-labs/kense/tree/main/ecosystem/checks/dual-vxlan)使用两台独立 Linux 客体，每台同时运行同 VNI 的两个隧道。在 IPv6 路由撤回时验证 IPv4 双向交换节点身份，并检查两个地址族各自的 HTTP、UDP、清理及冲突处理。
+
+## 控制器重启验收
+
+- tests/e2e.k 检查截断、重复别名、错误序号、中断标志、重复记录、缺失记录、缺失结束消息和额外结束消息。回环对端只收到读取链路的请求，失败不发布状态。
+- [双机实测](https://github.com/kense-labs/kense/tree/main/ecosystem/checks/controller-restart)在控制器被终止后用原有 VXLAN 新建跨沙箱连接，拒绝错误归属和过期 MAC，核对五类内核记录，恢复后清理已删除节点并继续处理 API 中断、节点删除与重建。

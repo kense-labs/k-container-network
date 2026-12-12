@@ -1,12 +1,15 @@
 namespace container_network;
 import std;
 import net;
+import os;
 import binary;
 import json;
 import .internal.network_val;
 import .internal.cni_ip;
 struct Attachment { index: i64 = -1, ipv4: u8[..64] = "", ipv6: u8[..64] = "", gateway4: u8[..64] = "", gateway6: u8[..64] = "" }
 fn network_diagnostic(rc: i64) -> const u8[:] {
+    if rc == 14 { return "uncertain kernel response"; } if rc == 15 { return "invalid kernel request"; }
+    if rc >= 20 && rc <= 24 { let labels = ["link mismatch", "address mismatch", "FDB mismatch", "neighbour mismatch", "route mismatch"]; return labels[rc - 20]; }
     if rc == 11 { return "invalid Node record"; } if rc == 12 { return "identity conflict"; } if rc == 13 { return "incomplete list"; } if rc == 410 { return "relist required"; }
     if rc == 6 { return "stale snapshot"; } if rc == 7 { return "route capacity"; } if rc == 8 { return "invalid route scope"; } if rc == 9 { return "invalid peer lease"; } if rc == 10 { return "conflicting peer lease"; }
     if rc == 0 { return "ok"; } if rc == 1 { return "invalid CNI result"; } if rc == 2 { return "missing or ambiguous interface"; } if rc == 3 { return "invalid IP association"; } if rc == 4 { return "invalid CIDR or gateway"; } return "duplicate address family";
@@ -440,8 +443,9 @@ fn sync_routes(handle: i64, device: i64, ms: i32, table: const GatewayTable&, st
 // Linux IPv4 and IPv6 VXLAN over a dedicated route netlink socket. One interface per owner.
 struct Vtep { lease: Lease = Lease { .. }, mac: u8[6] = [0; 6] }
 struct Overlay {
-    parent:  i64      = 0, device: i64 = 0, vni: i64 = 1, port: i64 = 8472, mtu: i64 = 1450,
-    cluster: u8[..64] = "", link: u8[..64] = "", local: Vtep = Vtep { .. },
+    owner:   u8[..128] = "",
+    parent:  i64       = 0, device: i64 = 0, vni: i64 = 1, port: i64 = 8472, mtu: i64 = 1450,
+    cluster: u8[..64]  = "", link: u8[..64] = "", local: Vtep = Vtep { .. },
 }
 struct Tunnel {
     serial: i64     = 0, committed: i64 = 0,
@@ -452,6 +456,7 @@ fn unicast_mac(mac: const u8[:]) -> bool {
     return mac.len == 6 && (mac[0] & 1) == 0 && mac != "\x00\x00\x00\x00\x00\x00";
 }
 fn overlay_valid(cfg: const Overlay&) -> bool {
+    if cfg.owner.len > 0 && !identifier(cfg.owner, 128) { return false; }
     if cfg.parent < 1 || cfg.device < 1 || cfg.parent == cfg.device || cfg.parent > 2147483647 || cfg.device > 2147483647 { return false; }
     if cfg.vni < 1 || cfg.vni > 16777215 || cfg.port < 1 || cfg.port > 65535 || cfg.mtu < 576 || cfg.mtu > 65485 { return false; }
     var pool = Prefix { .. }; var lan = Prefix { .. }; var own = Prefix { .. };
@@ -497,6 +502,7 @@ fn overlay_message(cfg: const Overlay&, peer: const Vtep&, op: i64, add: bool, s
         let name = if v6 { if cfg.vni > 9999 { "vxlan6." } else { "flannel-v6." } } else if cfg.vni > 9999999 { "vxlan." } else { "flannel." };
         attribute(body, 3, str(name, cfg.vni, "\x00"));
         if add {
+            if cfg.owner.len > 0 { attribute(body, 20, str("kense:", cfg.owner, "\x00")); }
             attribute(body, 1, cfg.local.mac); number_attr(body, 4, cfg.mtu);
             var data = str(""); var info = str(""); var port = str("");
             number_attr(data, 1, cfg.vni); number_attr(data, 3, cfg.parent);
@@ -527,6 +533,9 @@ fn overlay_request(fd: i64, ms: i32, t: Tunnel&, peer: const Vtep&, op: i64, add
     if t.uncertain { return 14; }
     var msg = str("");
     if fd < 1 || fd > 2147483648 || ms < 1 || ms > 60000 || !overlay_message(t.spec, peer, op, add, t.sequence + 1, msg) { return 15; }
+    return submit_overlay(fd, ms, t, msg);
+}
+fn submit_overlay(fd: i64, ms: i32, t: Tunnel&, msg: const u8[:]) -> i64 {
     t.sequence += 1;
     t.uncertain = true;
     if net::write(fd, msg) != msg.len || net::poll_read(fd, ms) != 1 { return 14; }
@@ -536,10 +545,26 @@ fn overlay_request(fd: i64, ms: i32, t: Tunnel&, peer: const Vtep&, op: i64, add
     if rc != 14 { t.uncertain = false; }
     return rc;
 }
+fn label_link(fd: i64, ms: i32, t: Tunnel&) -> i64 {
+    var attrs = str("");
+    attribute(attrs, 20, str("kense:", t.spec.owner, "\x00"));
+    var msg = str("");
+    binary::write_u32le(msg, (32 + attrs.len) as u32);
+    binary::write_u16le(msg, 16);
+    binary::write_u16le(msg, 5);
+    binary::write_u32le(msg, (t.sequence + 1) as u32);
+    binary::write_u32le(msg, 0);
+    binary::write_u32le(msg, 0);
+    binary::write_u32le(msg, t.spec.device as u32);
+    binary::write_u32le(msg, 0);
+    binary::write_u32le(msg, 0);
+    msg.append(attrs);
+    return submit_overlay(fd, ms, t, msg);
+}
 fn tunnel_link(fd: i64, ms: i32, cfg: const Overlay&, add: bool, t: Tunnel&) -> i64 {
     if t.uncertain { return 14; }
     if add {
-        if t.stage != 0 || !overlay_valid(cfg) || fd < 1 || fd > 2147483648 || ms < 1 || ms > 60000 || t.sequence > 4294967293 { return 15; }
+        if t.stage != 0 || !overlay_valid(cfg) || fd < 1 || fd > 2147483648 || ms < 1 || ms > 60000 || t.sequence > (if cfg.owner.len > 0 { 4294967292 } else { 4294967293 }) { return 15; }
         t.spec = cfg;
     } else if t.count != 0 || t.stage == 0 { return 15; }
     let blank = Vtep { .. };
@@ -548,11 +573,15 @@ fn tunnel_link(fd: i64, ms: i32, cfg: const Overlay&, add: bool, t: Tunnel&) -> 
         let rc = overlay_request(fd, ms, t, blank, if add { t.stage } else { t.stage - 1 }, add);
         if rc != 0 { return rc; }
         t.stage += if add { 1 } else { -1 };
+        if add && t.stage == 1 && cfg.owner.len > 0 {
+            let label = label_link(fd, ms, t);
+            if label != 0 { return label; }
+        }
     }
     return 0;
 }
 fn same_vtep(a: const Vtep&, b: const Vtep&) -> bool {
-    return a.mac[..] == b.mac[..] && a.lease.node[..] == b.lease.node[..] && a.lease.via[..] == b.lease.via[..] && a.lease.subnet[..] == b.lease.subnet[..];
+    return a.mac[..] == b.mac[..] && same_lease(a.lease, b.lease);
 }
 fn tunnel_peer(fd: i64, ms: i32, peer: const Vtep&, add: bool, t: Tunnel&) -> i64 {
     if t.uncertain { return 14; }
@@ -648,4 +677,175 @@ fn sync_tunnel(fd: i64, ms: i32, s: const RouteStream&, t: Tunnel&) -> i64 {
     }
     t.committed = serial;
     return 0;
+}
+
+// A required attribute must be nonempty, unique and contained in a complete
+// aligned list. Attribute types in nested link information carry flag bits.
+fn route_attr(data: const u8[:], kind: i64) -> const u8[:] {
+    var at = 0; var begin = 0; var end = 0;
+    while at < data.len {
+        if data.len - at < 4 { return ""; }
+        let size = binary::u16le(data, at) as i64;
+        let aligned = (size + 3) / 4 * 4;
+        if size < 4 || aligned > data.len - at { return ""; }
+        if (binary::u16le(data, at + 2) & 16383) == kind {
+            if begin != 0 { return ""; }
+            begin = at + 4; end = at + size;
+        }
+        at += aligned;
+    }
+    return data[begin..end];
+}
+fn equal_attr(want: const u8[:], actual: const u8[:], kind: i64) -> bool {
+    let field = route_attr(want, kind);
+    return field.len > 0 && field == route_attr(actual, kind);
+}
+fn owned_link(want: const u8[:], actual: const u8[:]) -> bool {
+    if want.len < 32 || actual.len < 32 || want[20..24] != actual[20..24] || (actual[24] & 1) == 0 { return false; }
+    let a = want[32..]; let b = actual[32..];
+    if !equal_attr(a, b, 20) { return false; }
+    for kind in [1, 3, 4] { if !equal_attr(a, b, kind) { return false; } }
+    let x = route_attr(a, 18); let y = route_attr(b, 18);
+    if !equal_attr(x, y, 1) { return false; }
+    let u = route_attr(x, 2); let v = route_attr(y, 2);
+    for kind in [1, 3, 7, 15] { if !equal_attr(u, v, kind) { return false; } }
+    return equal_attr(u, v, 4) || equal_attr(u, v, 17);
+}
+fn matches_entry(op: i64, want: const u8[:], actual: const u8[:]) -> bool {
+    if op < 0 || op > 4 || want.len < 28 || actual.len < 28 || want[4..6] != actual[4..6] || binary::u32le(actual, 0) != actual.len { return false; }
+    if op == 0 { return owned_link(want, actual); }
+    if actual[16] != want[16] { return false; }
+    if op == 1 {
+        let addr = route_attr(want[24..], 1);
+        let local = route_attr(actual[24..], 2);
+        if (actual[16] == 2 || local.len > 0) && local != addr { return false; }
+        return actual[17] == want[17] && actual[20..24] == want[20..24] && addr.len > 0 && route_attr(actual[24..], 1) == addr && (actual[18] & 0x48) == 0;
+    }
+    let x = want[28..]; let y = actual[28..];
+    if op == 4 {
+        if want[17..24] != actual[17..24] || (actual[24] & 4) == 0 { return false; }
+        for kind in [1, 4, 5, 6] { if !equal_attr(x, y, kind) { return false; } }
+        return true;
+    }
+    if actual[20..24] != want[20..24] || (actual[24] & 128) == 0 { return false; }
+    return equal_attr(x, y, 1) && equal_attr(x, y, 2);
+}
+fn dump_request(op: i64, family: i64, seq: i64, out: u8[>..]&) -> bool {
+    if op < 0 || op > 4 || (family != 2 && family != 10) || seq < 1 || seq > 4294967295 || out.len != 0 { return false; }
+    let kinds = [18, 22, 30, 30, 26];
+    let sizes = [32, 24, 28, 28, 28];
+    binary::write_u32le(out, sizes[op] as u32);
+    binary::write_u16le(out, kinds[op] as u16);
+    binary::write_u16le(out, 0x301);
+    binary::write_u32le(out, seq as u32);
+    binary::write_u32le(out, 0);
+    out.push(if op == 0 { 0 } else if op == 2 { 7 } else { family as u8 });
+    while out.len < sizes[op] { out.push(0); }
+    return true;
+}
+// Check one complete multipart record from a dedicated, freshly opened socket.
+fn dump_frame(data: const u8[:], seq: i64, kind: i64) -> i64 {
+    if data.len < 16 || binary::u32le(data, 0) != data.len || binary::u32le(data, 8) != seq { return 14; }
+    let flags = binary::u16le(data, 6);
+    if flags != 2 { return 14; }
+    let code = binary::u16le(data, 4);
+    if code == 3 { return if data.len == 20 && binary::u32le(data, 16) == 0 { 0 } else { 14 }; }
+    let minimum = if kind == 16 { 32 } else if kind == 20 { 24 } else { 28 };
+    return if code == kind && data.len >= minimum { 1 } else { 14 };
+}
+
+fn inspect_dump(fd: i64, ms: i32, op: i64, family: i64, t: Tunnel&) -> i64 {
+    var req = str("");
+    if !dump_request(op, family, t.sequence + 1, req) { return 15; }
+    t.sequence += 1;
+    let deadline = clock_ns() / 1000000 + ms;
+    if net::write_some(fd, req) != req.len { return 14; }
+    let target = if op < 2 { 1 } else { t.count };
+    let types = [16, 20, 28, 28, 24];
+    var seen: bool[64] = [false; 64];
+    var count = 0;
+    var expected = str("");
+    var start: i64[65] = [0; 65];
+    for j in target {
+        var msg = str("");
+        if !overlay_message(t.spec, t.peers[j], op, true, 1, msg) { return 15; }
+        expected.append(msg); start[j + 1] = expected.len;
+    }
+    var dev = str(""); binary::write_u32le(dev, t.spec.device as u32);
+    for packet in 128 {
+        let left = deadline - clock_ns() / 1000000;
+        if left <= 0 || net::poll_read(fd, left as i32) != 1 { return 14; }
+        var buf = str("");
+        if net::read_some(fd, buf, 65536) <= 0 || buf.len >= 65536 { return 14; }
+        var offset = 0;
+        while offset < buf.len {
+            if buf.len - offset < 16 { return 14; }
+            let n = binary::u32le(buf, offset) as i64;
+            if n < 16 || n > buf.len - offset || n % 4 != 0 { return 14; }
+            let frame = buf[offset..offset + n]; offset += n;
+            let status = dump_frame(frame, t.sequence, types[op]);
+            if status == 14 { return 14; }
+            if status == 0 {
+                if offset != buf.len { return 14; }
+                return if count == target { 0 } else { 20 + op };
+            }
+            if op == 4 {
+                if frame.len < 28 { return 14; }
+                if frame[16] != family || frame[20] != 254 || route_attr(frame[28..], 4) != dev[..] { continue; }
+                if frame[21] == 2 { continue; }
+            } else {
+                if frame[20..24] != dev[..] { continue; }
+                if op == 1 && (frame[16] != family || frame[19] == 253) { continue; }
+                if op == 2 || op == 3 {
+                    if frame.len < 28 { return 14; }
+                    if op == 2 && frame[16] != 7 { continue; }
+                    if op == 3 && (frame[16] != family || (frame[24] & 128) == 0) { continue; }
+                }
+            }
+            var found = false;
+            for j in target {
+                let want = expected[start[j]..start[j + 1]];
+                if matches_entry(op, want, frame) {
+                    if seen[j] { return 20 + op; }
+                    seen[j] = true; count += 1; found = true; break;
+                }
+            }
+            if !found { return 20 + op; }
+        }
+    }
+    return 14;
+}
+// Rebuild the acknowledged set only after five complete read-only kernel dumps.
+// The caller supplies the last committed peer inventory and a stable owner tag.
+fn recover_tunnel(fd: i64, ms: i32, cfg: const Overlay&, prior: const RouteStream&, out: Tunnel&) -> i64 {
+    if fd < 1 || fd > 2147483648 || ms < 1 || ms > 60000 || cfg.owner.len == 0 || !overlay_valid(cfg) { return 15; }
+    if out.stage != 0 || out.count != 0 || out.sequence != 0 || out.uncertain || out.serial != 0 || out.committed != 0 { return 15; }
+    if prior.count < 1 || prior.count > 65 || prior.expired || !prior.local_ready { return 8; }
+    if prior.table.serial < 1 || prior.table.count < 0 || prior.table.count > 64 || prior.vni != cfg.vni || prior.table.cluster[..] != cfg.cluster[..] || prior.table.link[..] != cfg.link[..] { return 8; }
+    var local = Vtep { .. };
+    if !stream_vtep(prior, cfg.local.lease.node, local) || !same_vtep(cfg.local, local) || !same_lease(prior.table.local, local.lease) { return 8; }
+    var active = 0;
+    for i in prior.count { if prior.nodes[i].active { active += 1; } }
+    if active != prior.table.count + 1 { return 8; }
+    var validated = GatewayTable { .. };
+    if replace_gateways(1, cfg.cluster, cfg.link, cfg.local.lease, prior.table.rows[..prior.table.count], validated) != 0 { return 9; }
+    var t = Tunnel { spec: cfg, count: prior.table.count, .. };
+    for i in t.count {
+        let row = prior.table.rows[i];
+        if !stream_vtep(prior, row.node, t.peers[i]) || !same_lease(row, t.peers[i].lease) || !peer_valid(cfg, t.peers[i]) { return 9; }
+        for j in i { if t.peers[j].mac[..] == t.peers[i].mac[..] { return 9; } }
+        t.steps[i] = 3;
+    }
+    let family_id = if family(cfg.cluster, "") == 4 { 2 } else { 10 };
+    for op in 5 {
+        let rc = inspect_dump(fd, ms, op, family_id, t);
+        if rc != 0 { return rc; }
+    }
+    t.stage = 2;
+    out = t;
+    return 0;
+}
+
+fn same_lease(a: const Lease&, b: const Lease&) -> bool {
+    return a.node[..] == b.node[..] && a.subnet[..] == b.subnet[..] && a.via[..] == b.via[..];
 }
