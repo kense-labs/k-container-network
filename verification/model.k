@@ -19,4 +19,44 @@ fn main() {
         let post = if ok { out.index == 1 && (if i == 0 { out.ipv4[..] == addr[..] && out.gateway4[..] == gws[g] } else { out.ipv6[..] == addr[..] && out.gateway6[..] == gws[g] }) } else { out.index == 77 && out.ipv4.len == 0 && out.ipv6.len == 0 };
         law(n, ok, rc == 0, post); n += 1;
     } } } }
+    let local = container_network::Lease { "self", "10.42.1.0/24", "192.0.2.1" };
+    let current = container_network::Lease { "old", "10.42.5.0/24", "192.0.2.5" };
+    let seed = [current];
+    var prior = container_network::GatewayTable { .. };
+    assert(container_network::replace_gateways(2, "10.42.0.0/16", "192.0.2.0/24", local, seed, prior) == 0);
+    let subnets = ["10.42.2.0/24", "10.42.3.128/25", "10.42.1.0/25", "10.42.0.0/23", "10.42.2.1/24", "10.43.2.0/24", "10.42.0.0/16", "fd42::/64"];
+    let hops = ["192.0.2.2", "192.0.2.254", "192.0.2.1", "192.0.2.0", "192.0.2.255", "192.0.3.2", "fd00::1", "bad"];
+    let names = ["worker", "self", "bad..name", "-x"];
+    for i in 768 {
+        let s = i % 8;
+        let h = i / 8 % 8;
+        let m = i / 64 % 4;
+        let serial = i / 256 + 1;
+        let rows = [container_network::Lease { names[m], subnets[s], hops[h] }];
+        var table = prior;
+        let rc = container_network::replace_gateways(serial, "10.42.0.0/16", "192.0.2.0/24", local, rows, table);
+        let ok = s < 2 && h < 2 && m == 0 && serial == 3;
+        let old = table.count == 1 && table.serial == 2 && table.rows[0].node[..] == "old" && table.rows[0].via[..] == "192.0.2.5";
+        let updated = table.count == 1 && table.serial == 3 && table.rows[0].node[..] == "worker" && table.rows[0].via[..] == hops[h] && table.rows[0].subnet[..] == subnets[s];
+        law(336 + i, ok, rc == 0, (if ok { updated } else { old }) && (serial == 3 || rc == 6));
+    }
+    for i in 256 {
+        var dest = container_network::Lease { "old-value", .. };
+        let actual = container_network::gateway_for(prior, str("10.42.5.", i), dest);
+        let expected = i > 0 && i < 255;
+        law(1104 + i, expected, actual, if expected { dest.via[..] == "192.0.2.5" } else { dest.node[..] == "old-value" });
+    }
+
+    for i in 32 {
+        let a = container_network::Lease { "east", "10.42.2.0/24", "192.0.2.2" };
+        var b = container_network::Lease { "west", "10.42.3.0/24", "192.0.2.3" };
+        if (i & 1) != 0 { b.node = "east"; }
+        if (i & 2) != 0 { b.via = "192.0.2.2"; }
+        if (i & 4) != 0 { b.subnet = "10.42.2.128/25"; }
+        let rows = [a, b];
+        var state = prior;
+        let rc = container_network::replace_gateways(3, if (i & 8) == 0 { "10.42.0.0/16" } else { "10.42.0.0/17" }, if (i & 16) == 0 { "192.0.2.0/24" } else { "192.0.2.0/25" }, local, rows, state);
+        let post = if i == 0 { state.count == 2 && state.rows[1].node[..] == "west" } else { state.count == 1 && state.serial == 2 && state.rows[0].node[..] == "old" };
+        law(1360 + i, i == 0, rc == 0, post && rc == (if i == 0 { 0 } else if i < 8 { 10 } else { 8 }));
+    }
 }
