@@ -24,3 +24,7 @@
 
 - tests/e2e.k 检查截断、重复别名、错误序号、中断标志、重复记录、缺失记录、缺失结束消息和额外结束消息。回环对端只收到读取链路的请求，失败不发布状态。
 - [双机实测](https://github.com/kense-labs/kense/tree/main/ecosystem/checks/controller-restart)在控制器被终止后用原有 VXLAN 新建跨沙箱连接，拒绝错误归属和过期 MAC，核对五类内核记录，恢复后清理已删除节点并继续处理 API 中断、节点删除与重建。
+
+## Flannel 子网文件
+
+[端到端测试](tests/e2e.k)逐字节核对双栈文件，覆盖 IPv6 压缩、IPv4 /30、写入失败和非法子网回滚。[模型](verification/model.k)另枚举 1536 组字段，核对成功编码与失败保留。详见[有界结果](verification/README.md)。
