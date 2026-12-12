@@ -1,9 +1,11 @@
 namespace container_network;
 import std;
+import json;
 import .internal.network_val;
 import .internal.cni_ip;
 struct Attachment { index: i64 = -1, ipv4: u8[..64] = "", ipv6: u8[..64] = "", gateway4: u8[..64] = "", gateway6: u8[..64] = "" }
 fn network_diagnostic(rc: i64) -> const u8[:] {
+    if rc == 11 { return "invalid Node record"; } if rc == 12 { return "identity conflict"; } if rc == 13 { return "incomplete list"; } if rc == 410 { return "relist required"; }
     if rc == 6 { return "stale snapshot"; } if rc == 7 { return "route capacity"; } if rc == 8 { return "invalid route scope"; } if rc == 9 { return "invalid peer lease"; } if rc == 10 { return "conflicting peer lease"; }
     if rc == 0 { return "ok"; } if rc == 1 { return "invalid CNI result"; } if rc == 2 { return "missing or ambiguous interface"; } if rc == 3 { return "invalid IP association"; } if rc == 4 { return "invalid CIDR or gateway"; } return "duplicate address family";
 }
@@ -133,4 +135,199 @@ fn gateway_for(table: const GatewayTable&, destination: const u8[:], out: Lease&
         if usable(table.networks[i], addr, size) { out = table.rows[i]; return true; }
     }
     return false;
+}
+
+struct RouteNode { lease: Lease = Lease { .. }, uid: u8[..128] = "", active: bool = false }
+struct RouteStream {
+    table: GatewayTable  = GatewayTable { .. }, version: u8[..255] = "", count: i64 = 0,
+    nodes: RouteNode[65] = [RouteNode { .. }; 65], expired: bool = false, local_ready: bool = false,
+}
+fn unique_object(obj: json::Node?) -> bool {
+    guard obj else { return false; }
+    match obj.val { Obj => {}, _ => { return false; }, }
+    var field = obj.first;
+    var n = 0;
+    while field {
+        n += 1;
+        if n > 256 { return false; }
+        var next = field.next;
+        while next { if next.key == field.key { return false; } next .= next.next; }
+        field .= field.next;
+    }
+    return true;
+}
+fn value(obj: json::Node?, key: const u8[:]) -> const u8[:] {
+    let s, ok = json::as_string(json::member(obj, key));
+    return if ok { s } else { "" };
+}
+fn identifier(s: const u8[:], limit: i64) -> bool {
+    if s.len == 0 || s.len > limit { return false; }
+    for c in s { if c < 33 || c > 126 { return false; } }
+    return true;
+}
+fn pod_range(spec: json::Node?, size: i64, lease: Lease&) -> bool {
+    if !unique_object(spec) { return false; }
+    let one = value(spec, "podCIDR");
+    if json::member(spec, "podCIDR") && one.len == 0 { return false; }
+    let all = json::member(spec, "podCIDRs");
+    if all {
+        match all.val { Arr => {}, _ => { return false; }, }
+        var item = all.first;
+        var prior = 0;
+        var count = 0;
+        while item {
+            let cidr, ok = json::as_string(item);
+            let f = family(cidr, "");
+            if !ok || f == 0 || f == prior || count >= 2 || (count == 0 && one.len > 0 && one != cidr) { return false; }
+            if f == size { lease.subnet = cidr; }
+            prior = f;
+            count += 1;
+            item .= item.next;
+        }
+        if count != 0 { return lease.subnet.len > 0; }
+    }
+    if family(one, "") != size { return false; }
+    lease.subnet = one;
+    return true;
+}
+fn flannel_node(obj: json::Node?, meta: json::Node?, size: i64, out: RouteNode&) -> bool {
+    let annotations = json::member(meta, "annotations");
+    if !annotations { return true; }
+    if !unique_object(annotations) { return false; }
+    let marked = "flannel.alpha.coreos.com/kube-subnet-manager";
+    let backend = "flannel.alpha.coreos.com/backend-type";
+    for field in [marked, backend] {
+        let entry = json::member(annotations, field);
+        if entry {
+            let text, ok = json::as_string(entry);
+            if !ok || text.len == 0 { return false; }
+        }
+    }
+    if value(annotations, marked) != "true" || value(annotations, backend) != "host-gw" { return true; }
+    let addr = value(annotations, if size == 4 { "flannel.alpha.coreos.com/public-ip" } else { "flannel.alpha.coreos.com/public-ipv6" });
+    if addr.len == 0 || addr.len > 39 || !pod_range(json::member(obj, "spec"), size, out.lease) { return false; }
+    out.lease.via = addr;
+    out.active = true;
+    return true;
+}
+fn route_record(op: const u8[:], obj: json::Node?, size: i64, state: RouteStream&) -> i64 {
+    if !unique_object(obj) { return 11; }
+    let meta = json::member(obj, "metadata");
+    if !unique_object(meta) || json::member(meta, "namespace") { return 11; }
+    let rv = value(meta, "resourceVersion");
+    if !identifier(rv, 255) { return 11; }
+    if op == "BOOKMARK" {
+        if value(obj, "kind") != "Node" || value(obj, "apiVersion") != "v1" { return 11; }
+        state.version = rv;
+        return 0;
+    }
+    let name = value(meta, "name");
+    let uid = value(meta, "uid");
+    if name.len > 253 || !lease_name(name) || !identifier(uid, 128) { return 11; }
+    if op != "LIST" && (value(obj, "kind") != "Node" || value(obj, "apiVersion") != "v1") { return 11; }
+    if op == "LIST" && ((json::member(obj, "kind") && value(obj, "kind") != "Node") || (json::member(obj, "apiVersion") && value(obj, "apiVersion") != "v1")) { return 11; }
+    var index = state.count;
+    for i in state.count {
+        if state.nodes[i].lease.node[..] == name {
+            if state.nodes[i].uid[..] != uid { return 12; }
+            index = i;
+        } else if state.nodes[i].uid[..] == uid { return 12; }
+    }
+    if op == "LIST" || op == "ADDED" {
+        if index != state.count { return 12; }
+        if state.count >= 65 { return 7; }
+    } else if op != "MODIFIED" && op != "DELETED" { return 11; }
+    else if index == state.count { return 12; }
+    if op == "DELETED" {
+        state.count -= 1;
+        state.nodes[index] = state.nodes[state.count];
+        state.nodes[state.count] = RouteNode { .. };
+    } else {
+        var row = RouteNode { lease: Lease { name, .. }, uid: uid, .. };
+        if !flannel_node(obj, meta, size, row) { return 11; }
+        state.nodes[index] = row;
+        if index == state.count { state.count += 1; }
+    }
+    if op != "LIST" { state.version = rv; }
+    return 0;
+}
+fn publish_nodes(cluster: const u8[:], link: const u8[:], name: const u8[:], next: RouteStream&, out: RouteStream&) -> i64 {
+    var local = Lease { .. };
+    var rows: Lease[64] = [Lease { .. }; 64];
+    var n = 0;
+    for i in next.count {
+        if !next.nodes[i].active { continue; }
+        let lease = next.nodes[i].lease;
+        if lease.node[..] == name { local = lease; }
+        else {
+            if n >= 64 { return 7; }
+            rows[n] = lease; n += 1;
+        }
+    }
+    if next.table.serial == 9223372036854775807 { return 8; }
+    next.local_ready = local.node.len > 0;
+    if !next.local_ready {
+        if next.table.serial == 0 || next.table.local.node[..] != name { return 8; }
+        local = next.table.local;
+        n = 0;
+    }
+    let rc = replace_gateways(next.table.serial + 1, cluster, link, local, rows[..n], next.table);
+    if rc != 0 { return rc; }
+    out = next;
+    return 0;
+}
+fn list_nodes(body: u8[:], cluster: const u8[:], link: const u8[:], local: const u8[:], expected: i64, out: RouteStream&) -> i64 {
+    if expected != out.table.serial { return 6; }
+    if body.len == 0 || body.len > 1048576 { return 11; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(body, nodes, decoded);
+    if err.len > 0 || !unique_object(root) || value(root, "kind") != "NodeList" || value(root, "apiVersion") != "v1" { return 11; }
+    let meta = json::member(root, "metadata");
+    if !unique_object(meta) || !identifier(value(meta, "resourceVersion"), 255) { return 11; }
+    if json::member(meta, "continue") {
+        let token, ok = json::as_string(json::member(meta, "continue"));
+        if !ok || token.len > 0 { return 13; }
+    }
+    let items = json::member(root, "items");
+    guard items else { return 11; }
+    match items.val { Arr => {}, _ => { return 11; }, }
+    var next = RouteStream { table: out.table, version: value(meta, "resourceVersion"), .. };
+    var item = items.first;
+    let size = family(cluster, "");
+    while item {
+        let rc = route_record("LIST", item, size, next);
+        if rc != 0 { return rc; }
+        item .= item.next;
+    }
+    return publish_nodes(cluster, link, local, next, out);
+}
+fn watch_nodes(expected: i64, cursor: const u8[:], status: i64, body: u8[:], out: RouteStream&) -> i64 {
+    if out.expired || expected <= 0 || expected != out.table.serial || out.count < 0 || out.count > 65 || cursor != out.version[..] { return 6; }
+    if status == 410 { out.expired = true; return 410; }
+    if status != 200 { return if status > 0 { status } else { 11 }; }
+    if body.len > 1048576 || (body.len > 0 && body[body.len - 1] != 10) { return 11; }
+    if body.len == 0 { return 0; }
+    var next = out;
+    let size = family(out.table.cluster, "");
+    var count = 0;
+    for line in split(body, 10) {
+        if line.len == 0 { continue; }
+        count += 1;
+        if count > 128 { return 7; }
+        var nodes: json::Node[>..] = []; var decoded = str("");
+        let event, err = json::parse(line, nodes, decoded);
+        if err.len > 0 || !unique_object(event) { return 11; }
+        let op = value(event, "type");
+        let obj = json::member(event, "object");
+        if op == "ERROR" {
+            let code, valid = json::as_i64(json::member(obj, "code"));
+            if valid && code == 410 && unique_object(obj) { out.expired = true; return 410; }
+            return 11;
+        }
+        if op == "LIST" { return 11; }
+        let rc = route_record(op, obj, size, next);
+        if rc != 0 { return rc; }
+    }
+    if count == 0 { return 11; }
+    return publish_nodes(out.table.cluster, out.table.link, out.table.local.node, next, out);
 }

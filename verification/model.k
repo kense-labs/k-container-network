@@ -59,4 +59,37 @@ fn main() {
         let post = if i == 0 { state.count == 2 && state.rows[1].node[..] == "west" } else { state.count == 1 && state.serial == 2 && state.rows[0].node[..] == "old" };
         law(1360 + i, i == 0, rc == 0, post && rc == (if i == 0 { 0 } else if i < 8 { 10 } else { 8 }));
     }
+    stream_cases();
+}
+fn node(name: const u8[:], uid: const u8[:], subnet: const u8[:], via: const u8[:], backend: const u8[:]) -> u8[>..] {
+    return str("{\"kind\":\"Node\",\"apiVersion\":\"v1\",\"metadata\":{\"name\":\"", name, "\",\"uid\":\"", uid, "\",\"resourceVersion\":\"rv-b\",\"annotations\":{\"flannel.alpha.coreos.com/kube-subnet-manager\":\"true\",\"flannel.alpha.coreos.com/backend-type\":\"", backend, "\",\"flannel.alpha.coreos.com/public-ip\":\"", via, "\"}},\"spec\":{\"podCIDR\":\"", subnet, "\"}}");
+}
+fn stream_cases() {
+    let a = node("local", "id-a", "10.42.1.0/24", "192.0.2.1", "host-gw");
+    let b = node("peer", "id-b", "10.42.2.0/24", "192.0.2.2", "host-gw");
+    var doc = str("{\"kind\":\"NodeList\",\"apiVersion\":\"v1\",\"metadata\":{\"resourceVersion\":\"rv-a\"},\"items\":[", a, ",", b, "]}");
+    var initial = container_network::RouteStream { .. };
+    assert(container_network::list_nodes(doc, "10.42.0.0/16", "192.0.2.0/24", "local", 0, initial) == 0);
+    let ops = ["MODIFIED", "DELETED", "ADDED", "UNKNOWN"];
+    let ids = ["id-b", "different", "id-a", ""];
+    for i in 512 {
+        let op = i % 4;
+        let id = i / 4 % 4;
+        let bad = (i & 16) != 0;
+        let off = (i & 32) != 0;
+        let stale = (i & 64) != 0;
+        let wrong = (i & 128) != 0;
+        let expired = (i & 256) != 0;
+        let fresh = node("peer", ids[id], "10.42.2.0/24", if bad { "192.0.3.3" } else { "192.0.2.3" }, if off { "vxlan" } else { "host-gw" });
+        var line = str("{\"type\":\"", ops[op], "\",\"object\":", fresh, "}\n");
+        var state = initial;
+        let rc = container_network::watch_nodes(if stale { 0 } else { 1 }, if wrong { "wrong" } else { "rv-a" }, if expired { 410 } else { 200 }, line, state);
+        let allowed = !expired && !wrong && !stale && id == 0 && (op == 1 || (op == 0 && (!bad || off)));
+        let removed = op == 1 || off;
+        var dest = container_network::Lease { .. };
+        let found = container_network::gateway_for(state.table, "10.42.2.2", dest);
+        var post = state.version[..] == "rv-a" && state.table.serial == 1 && state.count == 2 && found && dest.via[..] == "192.0.2.2";
+        if allowed { post = state.version[..] == "rv-b" && state.table.serial == 2 && state.count == (if op == 1 { 1 } else { 2 }) && (if removed { !found } else { found && dest.via[..] == "192.0.2.3" }); }
+        law(1392 + i, allowed, rc == 0, post && state.expired == (expired && !wrong && !stale));
+    }
 }

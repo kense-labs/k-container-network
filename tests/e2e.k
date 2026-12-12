@@ -2,6 +2,7 @@ import std;
 import container_network from "..";
 fn main() {
     gateway_checks();
+    stream_checks();
     let doc = """
     {"cniVersion":"1.0.0","interfaces":[{"name":"cni0"},{"name":"eth0","sandbox":"/run/netns/a"},{"name":"eth0","sandbox":"/run/netns/b"}],
     "ips":[{"interface":2,"address":"10.42.1.2/24"},{"interface":1,"address":"fd00::2/64","gateway":"fd00::1"},{"interface":1,"address":"10.42.0.2/24","gateway":"10.42.0.1"}]}
@@ -51,4 +52,41 @@ fn gateway_checks() {
     assert(container_network::replace_gateways(2, "10.42.0.0/16", "192.0.2.0/24", me, many, v4) == 7 && v4.count == 64);
     assert(container_network::gateway_for(v4, "10.42.64.254", selected) && selected.node[..] == "node-63");
     assert(!container_network::gateway_for(v4, "10.42.64.255", selected));
+}
+
+fn node_doc(name: const u8[:], uid: const u8[:], ip: const u8[:], rv: const u8[:]) -> u8[>..] {
+    return str("{\"apiVersion\":\"v1\",\"kind\":\"Node\",\"metadata\":{\"name\":\"", name, "\",\"uid\":\"", uid, "\",\"resourceVersion\":\"", rv, "\",\"annotations\":{\"flannel.alpha.coreos.com/kube-subnet-manager\":\"true\",\"flannel.alpha.coreos.com/backend-type\":\"host-gw\",\"flannel.alpha.coreos.com/public-ipv6\":\"fd00::", ip, "\"}},\"spec\":{\"podCIDR\":\"10.42.", ip, ".0/24\",\"podCIDRs\":[\"10.42.", ip, ".0/24\",\"fd42:", ip, "::/64\"]}}");
+}
+fn stream_checks() {
+    let mine = node_doc("me", "one", "1", "100");
+    let peer = node_doc("peer", "two", "2", "101");
+    let new_peer = node_doc("peer", "three", "3", "103");
+    let prefix = "{\"apiVersion\":\"v1\",\"kind\":\"NodeList\",\"metadata\":{\"resourceVersion\":\"start+1\"";
+    var list = str(prefix, "},\"items\":[", mine, ",", peer, "]}");
+    var partial = str(prefix, ",\"continue\":\"later\"},\"items\":[", mine, "]}");
+    var state = container_network::RouteStream { .. };
+    assert(container_network::list_nodes(partial, "fd42::/16", "fd00::/64", "me", 0, state) == 13 && state.table.serial == 0);
+    assert(container_network::list_nodes(list, "fd42::/16", "fd00::/64", "me", 0, state) == 0 && state.local_ready && state.table.count == 1);
+    var next = container_network::Lease { .. };
+    assert(container_network::gateway_for(state.table, "fd42:2::2", next) && next.via[..] == "fd00::2");
+    var del = str("{\"type\":\"DELETED\",\"object\":", peer, "}\n");
+    let add = str("{\"type\":\"ADDED\",\"object\":", new_peer, "}\n");
+    var damaged = str(del, add, "{}\n");
+    assert(container_network::watch_nodes(1, "start+1", 200, damaged, state) == 11 && state.version[..] == "start+1" && state.nodes[1].uid[..] == "two");
+    var both = str(del, add);
+    for i in both.len {
+        if i == 0 || i == del.len { continue; }
+        assert(container_network::watch_nodes(1, "start+1", 200, both[..i], state) == 11 && state.table.serial == 1);
+    }
+    assert(container_network::watch_nodes(1, "start+1", 200, both, state) == 0 && state.version[..] == "103");
+    assert(!container_network::gateway_for(state.table, "fd42:2::2", next) && container_network::gateway_for(state.table, "fd42:3::2", next));
+    assert(container_network::watch_nodes(2, "103", 200, del, state) == 12 && state.table.count == 1);
+    var bookmark = str("{\"type\":\"BOOKMARK\",\"object\":{\"kind\":\"Node\",\"apiVersion\":\"v1\",\"metadata\":{\"resourceVersion\":\"mark\"}}}\n");
+    assert(container_network::watch_nodes(2, "103", 200, bookmark, state) == 0 && state.version[..] == "mark");
+    var error = str(del[..0], "{\"type\":\"ERROR\",\"object\":{\"code\":410}}\n");
+    assert(container_network::watch_nodes(3, "mark", 200, error, state) == 410 && state.expired && state.table.count == 1);
+    assert(container_network::watch_nodes(3, "mark", 200, bookmark, state) == 6);
+    assert(container_network::list_nodes(partial, "fd42::/16", "fd00::/64", "me", 3, state) == 13 && state.expired);
+    assert(container_network::list_nodes(list, "fd42::/16", "fd00::/64", "me", 3, state) == 0 && !state.expired);
+    assert(container_network::watch_nodes(4, "start+1", 410, error, state) == 410 && state.expired);
 }
