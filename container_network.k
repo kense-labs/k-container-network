@@ -7,6 +7,7 @@ import json;
 import .internal.network_val;
 import .internal.cni_ip;
 import .internal.cni_dotenv;
+import .internal.cni_atomic;
 struct Attachment { index: i64 = -1, ipv4: u8[..64] = "", ipv6: u8[..64] = "", gateway4: u8[..64] = "", gateway6: u8[..64] = "" }
 fn network_diagnostic(rc: i64) -> const u8[:] {
     if rc >= 33 && rc <= 39 { let errors = ["invalid flannel request", "attachment already recorded", "attachment record invalid", "bridge invocation failed", "bridge timeout or output limit", "bridge response invalid", "attachment file failure"]; return errors[rc - 33]; }
@@ -941,7 +942,7 @@ fn encode_subnets(s: const SubnetFile&, out: u8[>..]&) -> i64 {
 fn save_subnets(path: const u8[:], s: const SubnetFile&) -> i64 {
     var data = str("");
     if encode_subnets(s, data) != 0 { return 25; }
-    if path.len == 0 || contains(path, 0) || !write_file_atomic(path, data) { return 26; }
+    if !cni_atomic::replace_mode(path, data, 65536, 420, true) { return 26; }
     return 0;
 }
 

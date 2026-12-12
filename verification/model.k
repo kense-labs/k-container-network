@@ -1,3 +1,4 @@
+import os;
 import std;
 import container_network from "..";
 fn law(index: i64, expected: bool, actual: bool, post: bool) {
@@ -347,4 +348,24 @@ fn recovery_cases() {
         }
         law(index, fault == 0, ok, post); index += 1;
     } } } }
+    let file = str("subnet-", random_seed());
+    for i in 16 {
+        let present = i % 2 == 1;
+        let mode: i32 = if i % 4 < 2 { 384 } else { 416 };
+        if present { assert(write_file(file, "prior") && chmod(file, mode)); }
+        var cfg = container_network::SubnetFile { "10.42.0.0/16", "10.42.1.0/24", "", "", 1450, true };
+        if i >= 8 { cfg.mtu = 0; }
+        if i % 8 >= 4 { cfg.subnet4 = "10.43.1.0/24"; }
+        let rc = container_network::save_subnets(file, cfg);
+        var content = str("");
+        let expect = i < 4;
+        var state = stat_kind(file, false) == 0;
+        if present || expect {
+            state = read_file(file, content) && stat_mode(file, false) == (if present { mode } else { 420 });
+            if expect { state = state && starts_with(content, "FLANNEL_NETWORK=10.42.0.0/16"); }
+            else { state = state && content[..] == "prior"; }
+        }
+        law(index, expect, rc == 0, state); index += 1;
+        if stat_kind(file, false) == 1 { assert(delete_file(file)); }
+    }
 }

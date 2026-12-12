@@ -248,6 +248,8 @@ fn subnet_checks() {
     let want = "FLANNEL_NETWORK=10.42.0.0/16\nFLANNEL_SUBNET=10.42.1.1/24\nFLANNEL_IPV6_NETWORK=2001:cafe:22::/56\nFLANNEL_IPV6_SUBNET=2001:cafe:22:2::1/64\nFLANNEL_MTU=1450\nFLANNEL_IPMASQ=true\n";
     var tmp = str(""); assert(temp_dir(tmp)); let path = str(tmp, "/subnet-", clock_ns());
     assert(container_network::save_subnets(path, s) == 0); defer delete_file(path);
+    assert(stat_mode(path, false) == 420 && chmod(path, 384));
+    assert(container_network::save_subnets(path, s) == 0 && stat_mode(path, false) == 384);
     s.subnet6 = "2001:cafe:22:100::/64";
     assert(container_network::save_subnets(path, s) == 25);
     var data = str(""); assert(read_file(path, data) && data[..] == want);
