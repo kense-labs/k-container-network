@@ -14,3 +14,8 @@
 
 - tests/e2e.k 核对设备名称、网络序端口与 VNI 隔离。在 3 个写入阶段分别模拟内核拒绝和丢失确认，检查不提前记录成功、不在结果未知时继续写入。
 - [双机测试](https://github.com/kense-labs/kense/tree/main/ecosystem/checks/vxlan)从隔离 Kubernetes API 获取节点，回放删除和重建，分别核对 VXLAN 设备收发、跨节点 UDP 和 HTTP、撤销时 TCP 不可达、陈旧操作拒绝及设备清理。
+
+## 双栈 VXLAN 验收
+
+- tests/e2e.k 验证同一个节点的两套子网及 MAC 地址，缺失 IPv6 注解不得借用 IPv4 注解，错误 VNI 保留旧快照，错误地址族不写入隧道。
+- [双栈实测](https://github.com/kense-labs/kense/tree/main/ecosystem/checks/dual-vxlan)使用两台独立 Linux 客体，每台同时运行同 VNI 的两个隧道。在 IPv6 路由撤回时验证 IPv4 双向交换节点身份，并检查两个地址族各自的 HTTP、UDP、清理及冲突处理。

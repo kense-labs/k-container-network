@@ -207,7 +207,7 @@ fn flannel_node(obj: json::Node?, meta: json::Node?, size: i64, vni: i64, out: R
         }
     }
     if value(annotations, marked) != "true" || value(annotations, backend) != (if vni == 0 { "host-gw" } else { "vxlan" }) { return true; }
-    if vni != 0 && (size != 4 || !vtep_data(value(annotations, "flannel.alpha.coreos.com/backend-data"), vni, out.mac)) { return false; }
+    if vni != 0 && !vtep_data(value(annotations, if size == 4 { "flannel.alpha.coreos.com/backend-data" } else { "flannel.alpha.coreos.com/backend-v6-data" }), vni, out.mac) { return false; }
     let addr = value(annotations, if size == 4 { "flannel.alpha.coreos.com/public-ip" } else { "flannel.alpha.coreos.com/public-ipv6" });
     if addr.len == 0 || addr.len > 39 || !pod_range(json::member(obj, "spec"), size, out.lease) { return false; }
     out.lease.via = addr;
@@ -437,7 +437,7 @@ fn sync_routes(handle: i64, device: i64, ms: i32, table: const GatewayTable&, st
     return 0;
 }
 
-// Linux IPv4 VXLAN over a dedicated route netlink socket. One interface per owner.
+// Linux IPv4 and IPv6 VXLAN over a dedicated route netlink socket. One interface per owner.
 struct Vtep { lease: Lease = Lease { .. }, mac: u8[6] = [0; 6] }
 struct Overlay {
     parent:  i64      = 0, device: i64 = 0, vni: i64 = 1, port: i64 = 8472, mtu: i64 = 1450,
@@ -456,7 +456,7 @@ fn overlay_valid(cfg: const Overlay&) -> bool {
     if cfg.vni < 1 || cfg.vni > 16777215 || cfg.port < 1 || cfg.port > 65535 || cfg.mtu < 576 || cfg.mtu > 65485 { return false; }
     var pool = Prefix { .. }; var lan = Prefix { .. }; var own = Prefix { .. };
     var ip: u8[16] = [0; 16];
-    return unicast_mac(cfg.local.mac) && prefix(cfg.cluster, pool) && pool.size == 4 && prefix(cfg.link, lan) && lan.size == 4 && !overlaps(pool, lan) && lease_valid(cfg.local.lease, pool, lan, own, ip);
+    return unicast_mac(cfg.local.mac) && prefix(cfg.cluster, pool) && prefix(cfg.link, lan) && lan.size == pool.size && (pool.size == 4 || (cfg.mtu >= 1280 && cfg.mtu <= 65465)) && !overlaps(pool, lan) && lease_valid(cfg.local.lease, pool, lan, own, ip);
 }
 fn peer_valid(cfg: const Overlay&, peer: const Vtep&) -> bool {
     if !overlay_valid(cfg) || !unicast_mac(peer.mac) || peer.mac[..] == cfg.local.mac[..] { return false; }
@@ -480,7 +480,9 @@ fn overlay_message(cfg: const Overlay&, peer: const Vtep&, op: i64, add: bool, s
     let endpoint = if op < 2 { cfg.local } else { peer };
     let gateway, mask, has = split_once(endpoint.lease.subnet, 47);
     var subnet = Prefix { .. }; var addr: u8[16] = [0; 16];
-    if !has || mask.len == 0 || !prefix(endpoint.lease.subnet, subnet) || cni_ip::parse(endpoint.lease.via, addr) != 4 { return false; }
+    if !has || mask.len == 0 || !prefix(endpoint.lease.subnet, subnet) || cni_ip::parse(endpoint.lease.via, addr) != subnet.size { return false; }
+    let n = subnet.size;
+    let v6 = n == 16;
     if op == 4 {
         var row = peer.lease;
         row.via = gateway;
@@ -492,24 +494,25 @@ fn overlay_message(cfg: const Overlay&, peer: const Vtep&, op: i64, add: bool, s
     if op == 0 {
         binary::write_u32le(body, 0); binary::write_u32le(body, cfg.device as u32);
         binary::write_u32le(body, 1); binary::write_u32le(body, 1);
-        attribute(body, 3, str(if cfg.vni > 9999999 { "vxlan." } else { "flannel." }, cfg.vni, "\x00"));
+        let name = if v6 { if cfg.vni > 9999 { "vxlan6." } else { "flannel-v6." } } else if cfg.vni > 9999999 { "vxlan." } else { "flannel." };
+        attribute(body, 3, str(name, cfg.vni, "\x00"));
         if add {
             attribute(body, 1, cfg.local.mac); number_attr(body, 4, cfg.mtu);
             var data = str(""); var info = str(""); var port = str("");
             number_attr(data, 1, cfg.vni); number_attr(data, 3, cfg.parent);
-            attribute(data, 4, addr[..4]); attribute(data, 7, "\x00");
+            attribute(data, if v6 { 17 } else { 4 }, addr[..n]); attribute(data, 7, "\x00");
             binary::write_u16be(port, cfg.port as u16); attribute(data, 15, port);
             attribute(info, 1, "vxlan\x00"); attribute(info, 2, data); attribute(body, 18, info);
         }
     } else if op == 1 {
-        body.append("\x02\x20\x00\x00"); binary::write_u32le(body, cfg.device as u32);
-        attribute(body, 2, subnet.bytes[..4]); attribute(body, 1, subnet.bytes[..4]);
+        body.append(if v6 { "\x0a\x80\x00\x00" } else { "\x02\x20\x00\x00" }); binary::write_u32le(body, cfg.device as u32);
+        attribute(body, 2, subnet.bytes[..n]); attribute(body, 1, subnet.bytes[..n]);
     } else {
-        body.push(if op == 2 { 7 } else { 2 }); body.append("\x00\x00\x00");
+        body.push(if op == 2 { 7 } else if v6 { 10 } else { 2 }); body.append("\x00\x00\x00");
         binary::write_u32le(body, cfg.device as u32);
         binary::write_u16le(body, if op == 2 { 130 } else { 128 });
         body.push(if op == 2 { 2 } else { 0 }); body.push(1);
-        attribute(body, 1, if op == 2 { addr[..4] } else { subnet.bytes[..4] });
+        attribute(body, 1, if op == 2 { addr[..n] } else { subnet.bytes[..n] });
         attribute(body, 2, peer.mac);
     }
     let kind = if op == 0 { 16 } else if op == 1 { 20 } else { 28 };
@@ -561,7 +564,8 @@ fn tunnel_peer(fd: i64, ms: i32, peer: const Vtep&, add: bool, t: Tunnel&) -> i6
         let old = t.peers[i];
         if same_vtep(old, peer) { index = i; break; }
         var existing = Prefix { .. };
-        if old.mac[..] == peer.mac[..] || old.lease.node[..] == peer.lease.node[..] || old.lease.via[..] == peer.lease.via[..] || !prefix(old.lease.subnet, existing) || overlaps(existing, candidate) { return 10; }
+        var a: u8[16] = [0; 16]; var b: u8[16] = [0; 16];
+        if cni_ip::parse(old.lease.via, a) == 0 || cni_ip::parse(peer.lease.via, b) == 0 || a[..] == b[..] || old.mac[..] == peer.mac[..] || old.lease.node[..] == peer.lease.node[..] || !prefix(old.lease.subnet, existing) || overlaps(existing, candidate) { return 10; }
     }
     if index == t.count && (!add || index == 64) { return 15; }
     let target = if add { 3 } else { 0 };

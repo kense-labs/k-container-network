@@ -6,6 +6,7 @@ fn main() {
     stream_checks();
     kernel_checks();
     vxlan_checks();
+    dual_checks();
     let doc = """
     {"cniVersion":"1.0.0","interfaces":[{"name":"cni0"},{"name":"eth0","sandbox":"/run/netns/a"},{"name":"eth0","sandbox":"/run/netns/b"}],
     "ips":[{"interface":2,"address":"10.42.1.2/24"},{"interface":1,"address":"fd00::2/64","gateway":"fd00::1"},{"interface":1,"address":"10.42.0.2/24","gateway":"10.42.0.1"}]}
@@ -164,4 +165,31 @@ fn vxlan_checks() {
             if missing == 1 { assert(container_network::tunnel_peer(fd, 100, remote, false, t) == 14 && t.sequence == 1); }
         }
     }
+}
+
+fn dual_checks() {
+    let head = """
+    {"apiVersion":"v1","kind":"NodeList","metadata":{"resourceVersion":"r1"},"items":[{"metadata":{"resourceVersion":"r1","name":"node-1","uid":"id1","annotations":{"flannel.alpha.coreos.com/kube-subnet-manager":"true","flannel.alpha.coreos.com/backend-type":"vxlan","flannel.alpha.coreos.com/public-ip":"192.0.2.1","flannel.alpha.coreos.com/public-ipv6":"fd00::1","flannel.alpha.coreos.com/backend-data":"{\"VNI\":1,\"VtepMAC\":\"02:00:00:00:04:01\"}"
+    """;
+    let tail = """
+    }},"spec":{"podCIDR":"10.42.1.0/24","podCIDRs":["10.42.1.0/24","fd42:1::/64"]}}]}
+    """;
+    let field = ",\"flannel.alpha.coreos.com/backend-v6-data\":\"{\\\"VNI\\\":";
+    let data = ",\\\"VtepMAC\\\":\\\"02:00:00:00:06:01\\\"}\"";
+    var missing = str(head, tail);
+    var wrong = str(head, field, "2", data, tail);
+    var list = str(head, field, "1", data, tail);
+    var four = container_network::RouteStream { vni: 1, .. };
+    var six = container_network::RouteStream { vni: 1, .. };
+    assert(container_network::list_nodes(missing, "10.42.0.0/16", "192.0.2.0/24", "node-1", 0, four) == 0);
+    assert(container_network::list_nodes(missing, "fd42::/16", "fd00::/64", "node-1", 0, six) == 11 && six.table.serial == 0);
+    assert(container_network::list_nodes(list, "fd42::/16", "fd00::/64", "node-1", 0, six) == 0);
+    assert(container_network::list_nodes(wrong, "fd42::/16", "fd00::/64", "node-1", 1, six) == 11);
+    assert(six.table.serial == 1 && six.nodes[0].mac[4] == 6 && six.table.local.subnet[..] == "fd42:1::/64");
+    assert(four.table.serial == 1 && four.nodes[0].mac[4] == 4 && four.table.local.subnet[..] == "10.42.1.0/24");
+    var local = container_network::Vtep { .. };
+    assert(container_network::stream_vtep(six, "node-1", local));
+    var t = container_network::Tunnel { stage: 2, spec: container_network::Overlay { local: local, cluster: "fd42::/16", link: "fd00::/64", parent: 2, device: 102, mtu: 1430, .. }, .. };
+    assert(container_network::sync_tunnel(1, 100, four, t) == 8 && t.committed == 0 && t.sequence == 0);
+    assert(container_network::sync_tunnel(1, 100, six, t) == 0 && t.committed == 1 && t.sequence == 0);
 }

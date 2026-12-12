@@ -62,6 +62,7 @@ fn main() {
     stream_cases();
     receipt_cases();
     overlay_cases();
+    dual_cases();
 }
 fn node(name: const u8[:], uid: const u8[:], subnet: const u8[:], via: const u8[:], backend: const u8[:]) -> u8[>..] {
     return str("{\"kind\":\"Node\",\"apiVersion\":\"v1\",\"metadata\":{\"name\":\"", name, "\",\"uid\":\"", uid, "\",\"resourceVersion\":\"rv-b\",\"annotations\":{\"flannel.alpha.coreos.com/kube-subnet-manager\":\"true\",\"flannel.alpha.coreos.com/backend-type\":\"", backend, "\",\"flannel.alpha.coreos.com/public-ip\":\"", via, "\"}},\"spec\":{\"podCIDR\":\"", subnet, "\"}}");
@@ -158,6 +159,48 @@ fn overlay_cases() {
             if op == 4 { post = post && buf.len == 60 && buf[24] == 4 && buf[40..44] == "\x0a\x2a\x02\x00" && buf[48] == 101; }
         }
         law(index, expected, ok, post);
+        index += 1;
+    } }
+}
+
+fn dual_cases() {
+    var index = 3336;
+    let local = container_network::Vtep { container_network::Lease { "one", "fd42:1::/64", "fd00::1" }, [2, 0, 0, 0, 6, 1] };
+    let peer = container_network::Vtep { container_network::Lease { "two", "fd42:2::/64", "fd00::2" }, [2, 0, 0, 0, 6, 2] };
+    let types = [16, 20, 28, 28, 24];
+    let mac = "\x02\x00\x00\x00\x06\x02";
+    let underlay = "\xfd\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02";
+    let subnet = "\xfd\x42\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+    for op in 5 { for flags in 16 { for mtu in [575, 576, 1279, 1280, 1430, 65465, 65466, 65485] {
+        var cfg = container_network::Overlay { parent: 2, device: 102, cluster: "fd42::/16", link: "fd00::/64", mtu: mtu, local: local, .. };
+        var other = peer;
+        let add = (flags & 1) == 0;
+        if (flags & 2) != 0 { cfg.link = "192.0.2.0/24"; }
+        if (flags & 4) != 0 { other.lease.via = "192.0.2.2"; }
+        if (flags & 8) != 0 { other.lease.subnet = "10.42.2.0/24"; }
+        let expected = (mtu == 1280 || mtu == 1430 || mtu == 65465) && (flags & 2) == 0 && (op < 2 || flags < 2);
+        var msg = str("");
+        let ok = container_network::overlay_message(cfg, other, op, add, 127, msg);
+        var post = msg.len == 0;
+        if ok && msg.len >= 32 {
+            post = msg[0] == msg.len && msg[4] == types[op] + (flags & 1) && msg[8] == 127;
+            if op == 0 {
+                post = post && find(msg, "flannel-v6.1\x00") >= 0 && (!add || find(msg, "\x14\x00\x11\x00\xfd\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01") >= 0);
+            }
+            if op == 1 { post = post && msg.len == 64 && msg[16] == 10 && msg[17] == 128 && msg[28..32] == "\xfd\x42\x00\x01" && msg[28..44] == msg[48..64]; }
+            if op == 2 || op == 3 { post = post && msg.len == 60 && msg[16] == (if op == 2 { 7 } else { 10 }) && msg[32..48] == (if op == 2 { underlay } else { subnet }) && msg[52..58] == mac; }
+            if op == 4 { post = post && msg.len == 84 && msg[16] == 10 && msg[17] == 64 && msg[24] == 4 && msg[32..48] == subnet && msg[52..68] == subnet && msg[72] == 102; }
+        }
+        law(index, expected, ok, post);
+        index += 1;
+    } } }
+    let aliases = ["fd00::2", "FD00::2", "fd00:0:0:0:0:0:0:2", "fd00::0002", "fd00::3", "fd00::1", "192.0.2.2", "::"];
+    for i in 8 { for add in [true, false] {
+        var state = container_network::Tunnel { spec: container_network::Overlay { parent: 2, device: 102, cluster: "fd42::/16", link: "fd00::/64", mtu: 1430, local: local, .. }, stage: 2, count: 1, .. };
+        state.peers[0] = peer; state.steps[0] = 3;
+        let other = container_network::Vtep { container_network::Lease { "three", "fd42:3::/64", aliases[i] }, [2, 0, 0, 0, 6, 3] };
+        let rc = container_network::tunnel_peer(0, 100, other, add, state);
+        law(index, i < 4, rc == 10, rc == (if i < 4 { 10 } else { 15 }) && state.count == 1 && state.steps[0] == 3 && state.sequence == 0 && !state.uncertain && state.peers[0].lease.node[..] == "two");
         index += 1;
     } }
 }
