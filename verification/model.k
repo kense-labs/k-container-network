@@ -61,6 +61,7 @@ fn main() {
     }
     stream_cases();
     receipt_cases();
+    overlay_cases();
 }
 fn node(name: const u8[:], uid: const u8[:], subnet: const u8[:], via: const u8[:], backend: const u8[:]) -> u8[>..] {
     return str("{\"kind\":\"Node\",\"apiVersion\":\"v1\",\"metadata\":{\"name\":\"", name, "\",\"uid\":\"", uid, "\",\"resourceVersion\":\"rv-b\",\"annotations\":{\"flannel.alpha.coreos.com/kube-subnet-manager\":\"true\",\"flannel.alpha.coreos.com/backend-type\":\"", backend, "\",\"flannel.alpha.coreos.com/public-ip\":\"", via, "\"}},\"spec\":{\"podCIDR\":\"", subnet, "\"}}");
@@ -119,4 +120,44 @@ fn receipt_cases() {
         let format = request.len == (if v == 0 { 60 } else { 84 }) && request[4] == (if add { 24 } else { 25 }) && request[6] == 5 && request[7] == (if add { 6 } else { 0 }) && request[16] == (if v == 0 { 2 } else { 10 }) && request[17] == (if v == 0 { 24 } else { 64 });
         law(1904 + i, expected == 0, rc == 0, format && rc == expected);
     }
+}
+
+fn overlay_cases() {
+    let ids = [0, 1, 2, 16777215, 16777216];
+    let texts = ["02:00:00:00:00:01", "FE:01:02:03:04:aB", "03:00:00:00:00:01", "00:00:00:00:00:00", "02-00:00:00:00:01", "02:00:00:00:00:0g", "02:00:00:00:00:0", ""];
+    var index = 2416;
+    for i in 5 { for j in 5 { for m in 8 { for kind in 3 {
+        var mac: u8[6] = [77; 6];
+        let doc = str("{\"VNI\":", ids[j], ",\"VtepMAC\":\"", texts[m], "\"", if kind == 0 { "}" } else if kind == 1 { ",\"VNI\":1}" } else { "" });
+        let expected = i > 0 && i < 4 && i == j && m < 2 && kind == 0;
+        let ok = container_network::vtep_data(doc, ids[i], mac);
+        let post = if expected { mac[..] == (if m == 0 { "\x02\x00\x00\x00\x00\x01" } else { "\xfe\x01\x02\x03\x04\xab" }) } else { mac[..] == "MMMMMM" };
+        law(index, expected, ok, post);
+        index += 1;
+    } } } }
+    let own = container_network::Vtep { container_network::Lease { "node-1", "10.42.1.0/24", "192.0.2.1" }, [2, 0, 0, 0, 0, 1] };
+    let types = [16, 20, 28, 28, 24];
+    for op in 5 { for flags in 64 {
+        var cfg = container_network::Overlay { parent: 2, device: 101, local: own, cluster: "10.42.0.0/16", link: "192.0.2.0/24", .. };
+        var peer = container_network::Vtep { container_network::Lease { "node-2", "10.42.2.0/24", "192.0.2.2" }, [2, 0, 0, 0, 0, 2] };
+        let add = (flags & 1) == 0;
+        if (flags & 2) != 0 { cfg.device = cfg.parent; }
+        if (flags & 4) != 0 { cfg.port = 65536; }
+        if (flags & 8) != 0 { peer.mac = own.mac; }
+        if (flags & 16) != 0 { peer.lease.subnet = own.lease.subnet; }
+        if (flags & 32) != 0 { peer.lease.via = own.lease.via; }
+        let expected = (flags & 6) == 0 && (op < 2 || flags < 8);
+        var buf = str("");
+        let ok = container_network::overlay_message(cfg, peer, op, add, 42, buf);
+        var post = buf.len == 0;
+        if ok && buf.len >= 32 {
+            post = buf[0] == buf.len && buf[4] == types[op] + (flags & 1) && buf[6] == 5 && buf[7] == (if add { 6 } else { 0 }) && buf[8] == 42;
+            if op == 2 || op == 3 {
+                post = post && buf.len == 48 && buf[16] == (if op == 2 { 7 } else { 2 }) && buf[32..36] == (if op == 2 { "\xc0\x00\x02\x02" } else { "\x0a\x2a\x02\x00" }) && buf[40..46] == peer.mac[..];
+            }
+            if op == 4 { post = post && buf.len == 60 && buf[24] == 4 && buf[40..44] == "\x0a\x2a\x02\x00" && buf[48] == 101; }
+        }
+        law(index, expected, ok, post);
+        index += 1;
+    } }
 }

@@ -139,8 +139,9 @@ fn gateway_for(table: const GatewayTable&, destination: const u8[:], out: Lease&
     return false;
 }
 
-struct RouteNode { lease: Lease = Lease { .. }, uid: u8[..128] = "", active: bool = false }
+struct RouteNode { lease: Lease = Lease { .. }, uid: u8[..128] = "", active: bool = false, mac: u8[6] = [0; 6] }
 struct RouteStream {
+    vni:   i64           = 0,
     table: GatewayTable  = GatewayTable { .. }, version: u8[..255] = "", count: i64 = 0,
     nodes: RouteNode[65] = [RouteNode { .. }; 65], expired: bool = false, local_ready: bool = false,
 }
@@ -192,7 +193,7 @@ fn pod_range(spec: json::Node?, size: i64, lease: Lease&) -> bool {
     lease.subnet = one;
     return true;
 }
-fn flannel_node(obj: json::Node?, meta: json::Node?, size: i64, out: RouteNode&) -> bool {
+fn flannel_node(obj: json::Node?, meta: json::Node?, size: i64, vni: i64, out: RouteNode&) -> bool {
     let annotations = json::member(meta, "annotations");
     if !annotations { return true; }
     if !unique_object(annotations) { return false; }
@@ -205,7 +206,8 @@ fn flannel_node(obj: json::Node?, meta: json::Node?, size: i64, out: RouteNode&)
             if !ok || text.len == 0 { return false; }
         }
     }
-    if value(annotations, marked) != "true" || value(annotations, backend) != "host-gw" { return true; }
+    if value(annotations, marked) != "true" || value(annotations, backend) != (if vni == 0 { "host-gw" } else { "vxlan" }) { return true; }
+    if vni != 0 && (size != 4 || !vtep_data(value(annotations, "flannel.alpha.coreos.com/backend-data"), vni, out.mac)) { return false; }
     let addr = value(annotations, if size == 4 { "flannel.alpha.coreos.com/public-ip" } else { "flannel.alpha.coreos.com/public-ipv6" });
     if addr.len == 0 || addr.len > 39 || !pod_range(json::member(obj, "spec"), size, out.lease) { return false; }
     out.lease.via = addr;
@@ -246,7 +248,7 @@ fn route_record(op: const u8[:], obj: json::Node?, size: i64, state: RouteStream
         state.nodes[state.count] = RouteNode { .. };
     } else {
         var row = RouteNode { lease: Lease { name, .. }, uid: uid, .. };
-        if !flannel_node(obj, meta, size, row) { return 11; }
+        if !flannel_node(obj, meta, size, state.vni, row) { return 11; }
         state.nodes[index] = row;
         if index == state.count { state.count += 1; }
     }
@@ -259,6 +261,9 @@ fn publish_nodes(cluster: const u8[:], link: const u8[:], name: const u8[:], nex
     var n = 0;
     for i in next.count {
         if !next.nodes[i].active { continue; }
+        if next.vni != 0 {
+            for j in i { if next.nodes[j].active && next.nodes[j].mac[..] == next.nodes[i].mac[..] { return 10; } }
+        }
         let lease = next.nodes[i].lease;
         if lease.node[..] == name { local = lease; }
         else {
@@ -293,7 +298,7 @@ fn list_nodes(body: u8[:], cluster: const u8[:], link: const u8[:], local: const
     let items = json::member(root, "items");
     guard items else { return 11; }
     match items.val { Arr => {}, _ => { return 11; }, }
-    var next = RouteStream { table: out.table, version: value(meta, "resourceVersion"), .. };
+    var next = RouteStream { vni: out.vni, table: out.table, version: value(meta, "resourceVersion"), .. };
     var item = items.first;
     let size = family(cluster, "");
     while item {
@@ -362,7 +367,11 @@ fn route_message(row: const Lease&, device: i64, sequence: i64, add: bool, out: 
 }
 // 14 means no reliable acknowledgement. Negative results are Linux errno.
 fn route_ack(request: const u8[:], reply: const u8[:]) -> i64 {
-    if (request.len != 60 && request.len != 84) || reply.len < 36 || binary::u32le(request, 0) != request.len || binary::u32le(reply, 0) != reply.len || binary::u16le(reply, 4) != 2 { return 14; }
+    if request.len != 60 && request.len != 84 { return 14; }
+    return kernel_ack(request, reply);
+}
+fn kernel_ack(request: const u8[:], reply: const u8[:]) -> i64 {
+    if request.len < 16 || reply.len < 36 || binary::u32le(request, 0) != request.len || binary::u32le(reply, 0) != reply.len || binary::u16le(reply, 4) != 2 { return 14; }
     if reply[8..12] != request[8..12] || reply[20..36] != request[..16] { return 14; }
     let flags = binary::u16le(reply, 6);
     let err, ok = binary::read_i32le(reply, 16);
@@ -425,5 +434,214 @@ fn sync_routes(handle: i64, device: i64, ms: i32, table: const GatewayTable&, st
     }
     for j in table.count { state.installed[j] = rows[j]; }
     state.committed = table.serial;
+    return 0;
+}
+
+// Linux IPv4 VXLAN over a dedicated route netlink socket. One interface per owner.
+struct Vtep { lease: Lease = Lease { .. }, mac: u8[6] = [0; 6] }
+struct Overlay {
+    parent:  i64      = 0, device: i64 = 0, vni: i64 = 1, port: i64 = 8472, mtu: i64 = 1450,
+    cluster: u8[..64] = "", link: u8[..64] = "", local: Vtep = Vtep { .. },
+}
+struct Tunnel {
+    serial: i64     = 0, committed: i64 = 0,
+    spec:   Overlay = Overlay { .. }, sequence: i64 = 0, uncertain: bool = false,
+    stage:  i64     = 0, count: i64 = 0, peers: Vtep[64] = [Vtep { .. }; 64], steps: i64[64] = [0; 64],
+}
+fn unicast_mac(mac: const u8[:]) -> bool {
+    return mac.len == 6 && (mac[0] & 1) == 0 && mac != "\x00\x00\x00\x00\x00\x00";
+}
+fn overlay_valid(cfg: const Overlay&) -> bool {
+    if cfg.parent < 1 || cfg.device < 1 || cfg.parent == cfg.device || cfg.parent > 2147483647 || cfg.device > 2147483647 { return false; }
+    if cfg.vni < 1 || cfg.vni > 16777215 || cfg.port < 1 || cfg.port > 65535 || cfg.mtu < 576 || cfg.mtu > 65485 { return false; }
+    var pool = Prefix { .. }; var lan = Prefix { .. }; var own = Prefix { .. };
+    var ip: u8[16] = [0; 16];
+    return unicast_mac(cfg.local.mac) && prefix(cfg.cluster, pool) && pool.size == 4 && prefix(cfg.link, lan) && lan.size == 4 && !overlaps(pool, lan) && lease_valid(cfg.local.lease, pool, lan, own, ip);
+}
+fn peer_valid(cfg: const Overlay&, peer: const Vtep&) -> bool {
+    if !overlay_valid(cfg) || !unicast_mac(peer.mac) || peer.mac[..] == cfg.local.mac[..] { return false; }
+    var table = GatewayTable { .. };
+    let rows = [peer.lease];
+    return replace_gateways(1, cfg.cluster, cfg.link, cfg.local.lease, rows, table) == 0;
+}
+fn attribute(buf: u8[>..]&, kind: u16, data: const u8[:]) {
+    binary::write_u16le(buf, (data.len + 4) as u16);
+    binary::write_u16le(buf, kind);
+    buf.append(data);
+    while buf.len % 4 != 0 { buf.push(0); }
+}
+fn number_attr(buf: u8[>..]&, kind: u16, n: i64) {
+    binary::write_u16le(buf, 8); binary::write_u16le(buf, kind); binary::write_u32le(buf, n as u32);
+}
+// Operations in install order: link, address, FDB, neighbour, on-link route.
+fn overlay_message(cfg: const Overlay&, peer: const Vtep&, op: i64, add: bool, seq: i64, out: u8[>..]&) -> bool {
+    if op < 0 || op > 4 || seq < 1 || seq > 4294967295 || out.len != 0 || !overlay_valid(cfg) { return false; }
+    if op >= 2 && !peer_valid(cfg, peer) { return false; }
+    let endpoint = if op < 2 { cfg.local } else { peer };
+    let gateway, mask, has = split_once(endpoint.lease.subnet, 47);
+    var subnet = Prefix { .. }; var addr: u8[16] = [0; 16];
+    if !has || mask.len == 0 || !prefix(endpoint.lease.subnet, subnet) || cni_ip::parse(endpoint.lease.via, addr) != 4 { return false; }
+    if op == 4 {
+        var row = peer.lease;
+        row.via = gateway;
+        if !route_message(row, cfg.device, seq, add, out) { return false; }
+        out[24] = 4; // RTNH_F_ONLINK
+        return true;
+    }
+    var body = str("");
+    if op == 0 {
+        binary::write_u32le(body, 0); binary::write_u32le(body, cfg.device as u32);
+        binary::write_u32le(body, 1); binary::write_u32le(body, 1);
+        attribute(body, 3, str(if cfg.vni > 9999999 { "vxlan." } else { "flannel." }, cfg.vni, "\x00"));
+        if add {
+            attribute(body, 1, cfg.local.mac); number_attr(body, 4, cfg.mtu);
+            var data = str(""); var info = str(""); var port = str("");
+            number_attr(data, 1, cfg.vni); number_attr(data, 3, cfg.parent);
+            attribute(data, 4, addr[..4]); attribute(data, 7, "\x00");
+            binary::write_u16be(port, cfg.port as u16); attribute(data, 15, port);
+            attribute(info, 1, "vxlan\x00"); attribute(info, 2, data); attribute(body, 18, info);
+        }
+    } else if op == 1 {
+        body.append("\x02\x20\x00\x00"); binary::write_u32le(body, cfg.device as u32);
+        attribute(body, 2, subnet.bytes[..4]); attribute(body, 1, subnet.bytes[..4]);
+    } else {
+        body.push(if op == 2 { 7 } else { 2 }); body.append("\x00\x00\x00");
+        binary::write_u32le(body, cfg.device as u32);
+        binary::write_u16le(body, if op == 2 { 130 } else { 128 });
+        body.push(if op == 2 { 2 } else { 0 }); body.push(1);
+        attribute(body, 1, if op == 2 { addr[..4] } else { subnet.bytes[..4] });
+        attribute(body, 2, peer.mac);
+    }
+    let kind = if op == 0 { 16 } else if op == 1 { 20 } else { 28 };
+    binary::write_u32le(out, (body.len + 16) as u32);
+    binary::write_u16le(out, (if add { kind } else { kind + 1 }) as u16);
+    binary::write_u16le(out, if add { 0x605 } else { 5 });
+    binary::write_u32le(out, seq as u32); binary::write_u32le(out, 0);
+    out.append(body);
+    return true;
+}
+fn overlay_request(fd: i64, ms: i32, t: Tunnel&, peer: const Vtep&, op: i64, add: bool) -> i64 {
+    if t.uncertain { return 14; }
+    var msg = str("");
+    if fd < 1 || fd > 2147483648 || ms < 1 || ms > 60000 || !overlay_message(t.spec, peer, op, add, t.sequence + 1, msg) { return 15; }
+    t.sequence += 1;
+    t.uncertain = true;
+    if net::write(fd, msg) != msg.len || net::poll_read(fd, ms) != 1 { return 14; }
+    var answer = str("");
+    if net::read_some(fd, answer, 65536) <= 0 { return 14; }
+    let rc = kernel_ack(msg, answer);
+    if rc != 14 { t.uncertain = false; }
+    return rc;
+}
+fn tunnel_link(fd: i64, ms: i32, cfg: const Overlay&, add: bool, t: Tunnel&) -> i64 {
+    if t.uncertain { return 14; }
+    if add {
+        if t.stage != 0 || !overlay_valid(cfg) || fd < 1 || fd > 2147483648 || ms < 1 || ms > 60000 || t.sequence > 4294967293 { return 15; }
+        t.spec = cfg;
+    } else if t.count != 0 || t.stage == 0 { return 15; }
+    let blank = Vtep { .. };
+    let target = if add { 2 } else { 0 };
+    while t.stage != target {
+        let rc = overlay_request(fd, ms, t, blank, if add { t.stage } else { t.stage - 1 }, add);
+        if rc != 0 { return rc; }
+        t.stage += if add { 1 } else { -1 };
+    }
+    return 0;
+}
+fn same_vtep(a: const Vtep&, b: const Vtep&) -> bool {
+    return a.mac[..] == b.mac[..] && a.lease.node[..] == b.lease.node[..] && a.lease.via[..] == b.lease.via[..] && a.lease.subnet[..] == b.lease.subnet[..];
+}
+fn tunnel_peer(fd: i64, ms: i32, peer: const Vtep&, add: bool, t: Tunnel&) -> i64 {
+    if t.uncertain { return 14; }
+    if t.stage != 2 || t.count < 0 || t.count > 64 || !peer_valid(t.spec, peer) { return 15; }
+    var index = t.count;
+    var candidate = Prefix { .. };
+    if !prefix(peer.lease.subnet, candidate) { return 15; }
+    for i in t.count {
+        let old = t.peers[i];
+        if same_vtep(old, peer) { index = i; break; }
+        var existing = Prefix { .. };
+        if old.mac[..] == peer.mac[..] || old.lease.node[..] == peer.lease.node[..] || old.lease.via[..] == peer.lease.via[..] || !prefix(old.lease.subnet, existing) || overlaps(existing, candidate) { return 10; }
+    }
+    if index == t.count && (!add || index == 64) { return 15; }
+    let target = if add { 3 } else { 0 };
+    if t.steps[index] == target { return 6; }
+    while t.steps[index] != target {
+        let op = if add { 2 + t.steps[index] } else { 1 + t.steps[index] };
+        let rc = overlay_request(fd, ms, t, peer, op, add);
+        if rc != 0 { return rc; }
+        if index == t.count { t.peers[index] = peer; t.count += 1; }
+        t.steps[index] += if add { 1 } else { -1 };
+    }
+    if !add {
+        t.count -= 1;
+        t.steps[index] = t.steps[t.count]; t.peers[index] = t.peers[t.count];
+        t.steps[t.count] = 0; t.peers[t.count] = Vtep { .. };
+    }
+    return 0;
+}
+fn vtep_data(data: const u8[:], vni: i64, out: u8[:]) -> bool {
+    if data.len == 0 || data.len > 1024 || vni < 1 || vni > 16777215 || out.len != 6 { return false; }
+    var input = str(data); var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(input, nodes, decoded);
+    if err.len > 0 || !unique_object(root) { return false; }
+    let id, ok = json::as_i64(json::member(root, "VNI"));
+    let text = value(root, "VtepMAC");
+    if !ok || id != vni || text.len != 17 { return false; }
+    var mac: u8[6] = [0; 6];
+    for i in 6 {
+        if i > 0 && text[3 * i - 1] != ':' { return false; }
+        for j in 2 {
+            let c = text[3 * i + j];
+            var n = 0;
+            if c >= '0' && c <= '9' { n = c - 48; }
+            else if c >= 'a' && c <= 'f' { n = c - 87; }
+            else if c >= 'A' && c <= 'F' { n = c - 55; }
+            else { return false; }
+            mac[i] = (mac[i] * 16 + n) as u8;
+        }
+    }
+    if !unicast_mac(mac) { return false; }
+    for i in 6 { out[i] = mac[i]; }
+    return true;
+}
+fn stream_vtep(s: const RouteStream&, name: const u8[:], out: Vtep&) -> bool {
+    if s.vni == 0 || !s.local_ready || s.expired || s.count < 1 || s.count > 65 { return false; }
+    for i in s.count {
+        let node = s.nodes[i];
+        if node.active && node.lease.node[..] == name {
+            out = Vtep { node.lease, node.mac };
+            return true;
+        }
+    }
+    return false;
+}
+fn sync_tunnel(fd: i64, ms: i32, s: const RouteStream&, t: Tunnel&) -> i64 {
+    if t.uncertain { return 14; }
+    let serial = s.table.serial;
+    if s.expired || serial < t.serial || serial <= t.committed { return 6; }
+    if fd < 1 || fd > 2147483648 || ms < 1 || ms > 60000 || t.stage != 2 || t.count < 0 || t.count > 64 || s.table.count < 0 || s.table.count > 64 { return 15; }
+    if t.spec.vni != s.vni || t.spec.cluster[..] != s.table.cluster[..] || t.spec.link[..] != s.table.link[..] || t.spec.local.lease.node[..] != s.table.local.node[..] { return 8; }
+    var local = Vtep { .. };
+    if s.local_ready && (!stream_vtep(s, s.table.local.node, local) || !same_vtep(local, t.spec.local)) { return 8; }
+    var desired: Vtep[64] = [Vtep { .. }; 64];
+    for i in s.table.count {
+        if !stream_vtep(s, s.table.rows[i].node, desired[i]) || !peer_valid(t.spec, desired[i]) { return 9; }
+    }
+    t.serial = serial;
+    var index = 0;
+    while index < t.count {
+        let old = t.peers[index];
+        var keep = false;
+        for j in s.table.count { if same_vtep(old, desired[j]) { keep = true; break; } }
+        if keep { index += 1; continue; }
+        let rc = tunnel_peer(fd, ms, old, false, t);
+        if rc != 0 { return rc; }
+    }
+    for i in s.table.count {
+        let rc = tunnel_peer(fd, ms, desired[i], true, t);
+        if rc != 0 && rc != 6 { return rc; }
+    }
+    t.committed = serial;
     return 0;
 }

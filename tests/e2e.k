@@ -5,6 +5,7 @@ fn main() {
     gateway_checks();
     stream_checks();
     kernel_checks();
+    vxlan_checks();
     let doc = """
     {"cniVersion":"1.0.0","interfaces":[{"name":"cni0"},{"name":"eth0","sandbox":"/run/netns/a"},{"name":"eth0","sandbox":"/run/netns/b"}],
     "ips":[{"interface":2,"address":"10.42.1.2/24"},{"interface":1,"address":"fd00::2/64","gateway":"fd00::1"},{"interface":1,"address":"10.42.0.2/24","gateway":"10.42.0.1"}]}
@@ -127,5 +128,40 @@ fn kernel_checks() {
         if i >= 2 { assert(container_network::sync_routes(fd, 2, 100, again, state) == 14); }
         if i == 0 { assert(container_network::sync_routes(fd, 2, 100, again, state) == 0 && state.committed == 2); }
         assert(state.sequence == 1 && net::poll_read(peer, 10) == 0);
+    }
+}
+
+fn vxlan_checks() {
+    let local = container_network::Vtep { container_network::Lease { "node-1", "10.42.1.0/24", "192.0.2.1" }, [2, 0, 0, 0, 0, 1] };
+    let cfg = container_network::Overlay { parent: 2, device: 101, local: local, cluster: "10.42.0.0/16", link: "192.0.2.0/24", .. };
+    let remote = container_network::Vtep { container_network::Lease { "node-2", "10.42.2.0/24", "192.0.2.2" }, [2, 0, 0, 0, 0, 2] };
+    var msg = str("");
+    assert(container_network::overlay_message(cfg, remote, 0, true, 1, msg));
+    assert(find(msg, "flannel.1\x00") >= 0 && find(msg, "vxlan\x00") >= 0 && find(msg, "\x06\x00\x0f\x00\x21\x18\x00\x00") >= 0);
+    var mac: u8[6] = [9; 6];
+    assert(!container_network::vtep_data("{\"VNI\":2,\"VtepMAC\":\"02:00:00:00:00:02\"}", 1, mac) && mac[5] == 9);
+    let l = net::listen_tcp("127.0.0.1", 0); assert(l > 0); defer net::close(l);
+    for step in 3 {
+        for missing in 2 {
+            let fd = net::connect_tcp("127.0.0.1", net::local_port(l), 1000);
+            let peer = net::accept(l, 1000); assert(fd > 0 && peer > 0);
+            defer net::close(fd); defer net::close(peer);
+            var t = container_network::Tunnel { spec: cfg, stage: 2, .. };
+            if step > 0 { t.count = 1; t.peers[0] = remote; t.steps[0] = step; }
+            var expected = str("");
+            assert(container_network::overlay_message(cfg, remote, step + 2, true, 1, expected));
+            if missing == 0 {
+                let reply = str("\x24\x00\x00\x00\x02\x00\x00\x01\x01\x00\x00\x00\x12\x00\x00\x00\xef\xff\xff\xff", expected[..16]);
+                assert(net::write_all(peer, reply));
+            }
+            let code = container_network::tunnel_peer(fd, 100, remote, true, t);
+            assert(code == (if missing == 0 { -17 } else { 14 }) && t.uncertain == (missing == 1));
+            assert(t.count == (if step == 0 { 0 } else { 1 }) && t.steps[0] == step && t.sequence == 1);
+            var actual = str("");
+            assert(net::set_timeout(peer, 500, 500));
+            while actual.len < expected.len { assert(net::read(peer, actual, expected.len) > 0); }
+            assert(actual[..] == expected[..]);
+            if missing == 1 { assert(container_network::tunnel_peer(fd, 100, remote, false, t) == 14 && t.sequence == 1); }
+        }
     }
 }
