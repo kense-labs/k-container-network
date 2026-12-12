@@ -262,4 +262,23 @@ fn recovery_cases() {
         law(index, flags < 2, rc != 14, rc == (if flags == 0 { 1 } else if flags == 1 { 0 } else { 14 }));
         index += 1;
     }
+    let nets4 = ["", "10.42.0.0/16"]; let nets6 = ["", "fd42::/48"];
+    let hosts4 = ["", "10.42.3.1/24", "10.43.3.1/24", "10.42.3.0/24"];
+    let hosts6 = ["", "fd42:0:0:3::1/64", "fd43:0:0:3::1/64", "fd42:0:0:3::2/64"];
+    let sizes = ["67", "68", "1279", "1280", "1450", "65535", "65536", "-1"];
+    let flags = ["true", "false", "1"];
+    for a in 2 { for b in 2 { for x in 4 { for y in 4 { for m in 8 { for flag in 3 {
+        let expected = a + b > 0 && x == a && y == b && flag < 2 && m >= 1 + 2 * b && m <= 5;
+        var state = container_network::SubnetFile { "before", "v4", "prior", "v6", 42, true };
+        let status = container_network::decode_subnets(nets4[a], hosts4[x], nets6[b], hosts6[y], sizes[m], flags[flag], state);
+        var post = status == 25 && state.network4[..] == "before" && state.network6[..] == "prior" && state.subnet4[..] == "v4" && state.subnet6[..] == "v6" && state.mtu == 42 && state.ipmasq;
+        if expected {
+            var text = str("prior"); var want = str("");
+            if a == 1 { want.append("FLANNEL_NETWORK=10.42.0.0/16\nFLANNEL_SUBNET=10.42.3.1/24\n"); }
+            if b == 1 { want.append("FLANNEL_IPV6_NETWORK=fd42::/48\nFLANNEL_IPV6_SUBNET=fd42:0:0:3::1/64\n"); }
+            format(want, "FLANNEL_MTU=", sizes[m], "\nFLANNEL_IPMASQ=", flags[flag], "\n");
+            post = container_network::encode_subnets(state, text) == 0 && text[..] == want[..];
+        }
+        law(index, expected, status == 0, post); index += 1;
+    } } } } } }
 }

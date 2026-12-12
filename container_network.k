@@ -8,6 +8,7 @@ import .internal.network_val;
 import .internal.cni_ip;
 struct Attachment { index: i64 = -1, ipv4: u8[..64] = "", ipv6: u8[..64] = "", gateway4: u8[..64] = "", gateway6: u8[..64] = "" }
 fn network_diagnostic(rc: i64) -> const u8[:] {
+    if rc == 25 { return "invalid subnet file"; } if rc == 26 { return "subnet file write failed"; }
     if rc == 14 { return "uncertain kernel response"; } if rc == 15 { return "invalid kernel request"; }
     if rc >= 20 && rc <= 24 { let labels = ["link mismatch", "address mismatch", "FDB mismatch", "neighbour mismatch", "route mismatch"]; return labels[rc - 20]; }
     if rc == 11 { return "invalid Node record"; } if rc == 12 { return "identity conflict"; } if rc == 13 { return "incomplete list"; } if rc == 410 { return "relist required"; }
@@ -848,4 +849,95 @@ fn recover_tunnel(fd: i64, ms: i32, cfg: const Overlay&, prior: const RouteStrea
 
 fn same_lease(a: const Lease&, b: const Lease&) -> bool {
     return a.node[..] == b.node[..] && a.subnet[..] == b.subnet[..] && a.via[..] == b.via[..];
+}
+
+// Flannel stores the first host on disk but routes use the masked prefix.
+struct SubnetFile {
+    network4: u8[..64] = "", subnet4: u8[..64] = "",
+    network6: u8[..64] = "", subnet6: u8[..64] = "",
+    mtu:      i64      = 0, ipmasq: bool = false,
+}
+fn subnet_text(p: const Prefix&, host: bool) -> u8[>..] {
+    if p.size != 4 && p.size != 16 { return str(""); }
+    var data = p.bytes;
+    if host { data[p.size - 1] |= 1; }
+    var text = str("");
+    if p.size == 4 {
+        format(text, data[0] as i64, ".", data[1] as i64, ".", data[2] as i64, ".", data[3] as i64);
+    } else {
+        var words: i64[8] = [0; 8]; var begin = -1; var longest = 1; var zeros = 0;
+        for i in 8 {
+            words[i] = (data[2 * i] as i64) * 256 + data[2 * i + 1];
+            if words[i] == 0 {
+                zeros += 1;
+                if zeros > longest { begin = i + 1 - zeros; longest = zeros; }
+            } else { zeros = 0; }
+        }
+        var i = 0;
+        while i < 8 {
+            if i == begin { text.append("::"); i += longest; continue; }
+            if i > 0 && text[text.len - 1] != 58 { text.push(58); }
+            format_int(text, words[i], 16, 0, 48);
+            i += 1;
+        }
+    }
+    format(text, "/", p.bits);
+    return text;
+}
+fn subnet_pair(network: const u8[:], subnet: const u8[:], size: i64, reading: bool, cluster: Prefix&, local: Prefix&) -> bool {
+    if size != 4 && size != 16 { return false; }
+    if !prefix(network, cluster) || cluster.size != size || family(subnet, "") != size { return false; }
+    let ip, mask, has = split_once(subnet, 47);
+    let bits, ok = parse_int(mask);
+    if !has || !ok || bits < cluster.bits || bits > size * 8 - 2 { return false; }
+    local.bits = bits;
+    local.size = cni_ip::parse(ip, local.bytes);
+    if !covers(cluster, local.bytes, local.size) { return false; }
+    for i in bits..size * 8 {
+        if bit(local.bytes, i) != (reading && i == size * 8 - 1) { return false; }
+    }
+    local.bytes[size - 1] &= 254;
+    return true;
+}
+fn subnet_valid(s: const SubnetFile&) -> bool {
+    if s.network4.len == 0 && s.network6.len == 0 { return false; }
+    if (s.network4.len == 0) != (s.subnet4.len == 0) || (s.network6.len == 0) != (s.subnet6.len == 0) { return false; }
+    return s.mtu >= (if s.network6.len > 0 { 1280 } else { 68 }) && s.mtu <= 65535;
+}
+fn decode_subnets(network4: const u8[:], host4: const u8[:], network6: const u8[:], host6: const u8[:], mtu: const u8[:], masq: const u8[:], out: SubnetFile&) -> i64 {
+    if network4.len > 64 || network6.len > 64 || host4.len > 64 || host6.len > 64 { return 25; }
+    if mtu.len == 0 || mtu.len > 5 || (masq != "true" && masq != "false") { return 25; }
+    var next = SubnetFile { network4, host4, network6, host6, 0, masq == "true" };
+    for c in mtu { if !ascii::is_digit(c) { return 25; } next.mtu = next.mtu * 10 + c - 48; }
+    if !subnet_valid(next) { return 25; }
+    var cluster = Prefix { .. }; var local = Prefix { .. };
+    if network4.len > 0 {
+        if !subnet_pair(network4, host4, 4, true, cluster, local) { return 25; }
+        next.network4 = subnet_text(cluster, false)[..]; next.subnet4 = subnet_text(local, false)[..];
+    }
+    if network6.len > 0 {
+        if !subnet_pair(network6, host6, 16, true, cluster, local) { return 25; }
+        next.network6 = subnet_text(cluster, false)[..]; next.subnet6 = subnet_text(local, false)[..];
+    }
+    out = next; return 0;
+}
+fn encode_subnets(s: const SubnetFile&, out: u8[>..]&) -> i64 {
+    if !subnet_valid(s) { return 25; }
+    var data = str(""); var cluster = Prefix { .. }; var local = Prefix { .. };
+    if s.network4.len > 0 {
+        if !subnet_pair(s.network4, s.subnet4, 4, false, cluster, local) { return 25; }
+        format(data, "FLANNEL_NETWORK=", subnet_text(cluster, false), "\nFLANNEL_SUBNET=", subnet_text(local, true), "\n");
+    }
+    if s.network6.len > 0 {
+        if !subnet_pair(s.network6, s.subnet6, 16, false, cluster, local) { return 25; }
+        format(data, "FLANNEL_IPV6_NETWORK=", subnet_text(cluster, false), "\nFLANNEL_IPV6_SUBNET=", subnet_text(local, true), "\n");
+    }
+    format(data, "FLANNEL_MTU=", s.mtu, "\nFLANNEL_IPMASQ=", if s.ipmasq { "true" } else { "false" }, "\n");
+    out.clear(); out.append(data); return 0;
+}
+fn save_subnets(path: const u8[:], s: const SubnetFile&) -> i64 {
+    var data = str("");
+    if encode_subnets(s, data) != 0 { return 25; }
+    if path.len == 0 || contains(path, 0) || !write_file_atomic(path, data) { return 26; }
+    return 0;
 }

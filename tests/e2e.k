@@ -1,7 +1,9 @@
+import os;
 import net;
 import std;
 import container_network from "..";
 fn main() {
+    subnet_checks();
     gateway_checks();
     stream_checks();
     kernel_checks();
@@ -238,4 +240,25 @@ fn recovery_checks() {
         assert(wire.len == 32 && wire[4] == 18 && wire[6] == 1 && wire[7] == 3 && wire[8] == 1);
         assert(net::poll_read(peer, 10) == 0);
     }
+}
+fn subnet_checks() {
+    var s = container_network::SubnetFile { "10.42.0.0/16", "10.42.1.0/24", "2001:cafe:22::/56", "2001:cafe:22:2::/64", 1450, true };
+    let want = "FLANNEL_NETWORK=10.42.0.0/16\nFLANNEL_SUBNET=10.42.1.1/24\nFLANNEL_IPV6_NETWORK=2001:cafe:22::/56\nFLANNEL_IPV6_SUBNET=2001:cafe:22:2::1/64\nFLANNEL_MTU=1450\nFLANNEL_IPMASQ=true\n";
+    var tmp = str(""); assert(temp_dir(tmp)); let path = str(tmp, "/subnet-", clock_ns());
+    assert(container_network::save_subnets(path, s) == 0); defer delete_file(path);
+    s.subnet6 = "2001:cafe:22:100::/64";
+    assert(container_network::save_subnets(path, s) == 25);
+    var data = str(""); assert(read_file(path, data) && data[..] == want);
+    assert(container_network::decode_subnets("", "", "FD00::/48", "fd00:0:0:2:0:0:0:1/64", "1280", "false", s) == 0);
+    assert(s.network4.len == 0 && s.subnet6[..] == "fd00:0:0:2::/64" && !s.ipmasq);
+    assert(container_network::save_subnets("", s) == 26);
+    assert(container_network::encode_subnets(s, data) == 0 && data[..] == "FLANNEL_IPV6_NETWORK=fd00::/48\nFLANNEL_IPV6_SUBNET=fd00:0:0:2::1/64\nFLANNEL_MTU=1280\nFLANNEL_IPMASQ=false\n");
+    let invalid = ["fd00::1/127", "fd00::2/64", "fd00::/64", "fd00:::1/64", "fd00::1/32", "fd00::1/64,fd00::2/64", "10.42.1.1/24"];
+    for addr in invalid {
+        assert(container_network::decode_subnets("", "", "fd00::/48", addr, "1450", "true", s) == 25);
+        assert(s.subnet6[..] == "fd00:0:0:2::/64");
+    }
+    assert(container_network::decode_subnets("10.42.0.0/16", "10.42.1.253/30", "", "", "1500", "true", s) == 0 && s.subnet4[..] == "10.42.1.252/30");
+    s.subnet4 = "10.42.0.1/24";
+    assert(container_network::encode_subnets(s, data) == 25 && starts_with(data, "FLANNEL_IPV6_NETWORK="));
 }
