@@ -8,6 +8,7 @@ import .internal.network_val;
 import .internal.cni_ip;
 struct Attachment { index: i64 = -1, ipv4: u8[..64] = "", ipv6: u8[..64] = "", gateway4: u8[..64] = "", gateway6: u8[..64] = "" }
 fn network_diagnostic(rc: i64) -> const u8[:] {
+    if rc >= 27 && rc <= 32 { let errors = ["invalid IPAM request", "lease state or scope mismatch", "lease missing", "pool exhausted", "lease storage failure", "lease lock unavailable"]; return errors[rc - 27]; }
     if rc == 25 { return "invalid subnet file"; } if rc == 26 { return "subnet file write failed"; }
     if rc == 14 { return "uncertain kernel response"; } if rc == 15 { return "invalid kernel request"; }
     if rc >= 20 && rc <= 24 { let labels = ["link mismatch", "address mismatch", "FDB mismatch", "neighbour mismatch", "route mismatch"]; return labels[rc - 20]; }
@@ -939,5 +940,188 @@ fn save_subnets(path: const u8[:], s: const SubnetFile&) -> i64 {
     var data = str("");
     if encode_subnets(s, data) != 0 { return 25; }
     if path.len == 0 || contains(path, 0) || !write_file_atomic(path, data) { return 26; }
+    return 0;
+}
+
+// A slot belongs to a container/interface pair, shared by all requested families.
+// The first two host offsets are reserved for the network and bridge gateway.
+struct PoolSpec {
+    name:  u8[..128] = "", ranges: Prefix[2] = [Prefix { .. }; 2],
+    count: i64       = 0, capacity: i64 = 1024, routes: u8[..4096] = "",
+}
+fn safe_part(s: const u8[:], limit: i64) -> bool {
+    if s.len == 0 || s.len > limit || s[..] == "." || s[..] == ".." { return false; }
+    for c in s {
+        if !ascii::is_digit(c) && !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122) && c != 95 && c != 45 && c != 46 { return false; }
+    }
+    return true;
+}
+fn ipam_spec(body: u8[:], out: PoolSpec&) -> bool {
+    if body.len == 0 || body.len > 65536 { return false; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(body, nodes, decoded);
+    if err.len > 0 || !unique_object(root) || value(root, "cniVersion") != "1.0.0" { return false; }
+    let name = value(root, "name");
+    if !safe_part(name, 128) { return false; }
+    let ipam = json::member(root, "ipam");
+    guard ipam else { return false; }
+    if !unique_object(ipam) || value(ipam, "type") != "k-ipam" { return false; }
+    var field = ipam.first;
+    while field {
+        if field.key != "type" && field.key != "ranges" && field.key != "routes" { return false; }
+        field .= field.next;
+    }
+    let ranges = json::member(ipam, "ranges");
+    guard ranges else { return false; }
+    match ranges.val { Arr => {}, _ => { return false; }, }
+    var spec = PoolSpec { name: name, .. };
+    var group = ranges.first;
+    while group {
+        if spec.count == 2 { return false; }
+        match group.val { Arr => {}, _ => { return false; }, }
+        let row = group.first;
+        guard row else { return false; }
+        if row.next || !unique_object(row) { return false; }
+        let subnet = row.first;
+        guard subnet else { return false; }
+        if subnet.next || subnet.key != "subnet" { return false; }
+        var p = Prefix { .. };
+        if !prefix(value(row, "subnet"), p) || (spec.count > 0 && spec.ranges[0].size == p.size) { return false; }
+        let width = p.size * 8 - p.bits;
+        if width <= 10 {
+            let total = (1 << width) - (if p.size == 4 { 3 } else { 2 });
+            if total < spec.capacity { spec.capacity = total; }
+        }
+        spec.ranges[spec.count] = p;
+        spec.count += 1;
+        group .= group.next;
+    }
+    if spec.count == 0 { return false; }
+    let routes = json::member(ipam, "routes");
+    if routes {
+        match routes.val { Arr => {}, _ => { return false; }, }
+        var route = routes.first; var text = str("");
+        while route {
+            if !unique_object(route) { return false; }
+            let dst = value(route, "dst"); let size = family(dst, "");
+            if size == 0 || (spec.ranges[0].size != size && spec.ranges[1].size != size) { return false; }
+            var attr = route.first;
+            while attr {
+                if attr.key != "dst" && attr.key != "gw" { return false; }
+                attr .= attr.next;
+            }
+            if text.len > 0 { text.push(44); }
+            format(text, "{\"dst\":\"", dst, "\"");
+            let gw = value(route, "gw");
+            if json::member(route, "gw") {
+                if gw.len == 0 || family(dst, gw) == 0 { return false; }
+                format(text, ",\"gw\":\"", gw, "\"");
+            }
+            text.push(125);
+            if text.len > 4096 { return false; }
+            route .= route.next;
+        }
+        spec.routes = text[..];
+    }
+    out = spec;
+    return true;
+}
+fn valid_pool(spec: const PoolSpec&) -> bool {
+    if spec.count < 1 || spec.count > 2 || spec.capacity < 1 || spec.capacity > 1024 { return false; }
+    for i in spec.count {
+        let p = spec.ranges[i];
+        if (p.size != 4 && p.size != 16) || p.bits < 1 || p.bits > p.size * 8 - 2 { return false; }
+        if i > 0 && p.size == spec.ranges[0].size { return false; }
+        let width = p.size * 8 - p.bits;
+        if width <= 10 && spec.capacity > (1 << width) - (if p.size == 4 { 3 } else { 2 }) { return false; }
+        for j in p.bits..p.size * 8 { if bit(p.bytes, j) { return false; } }
+    }
+    return true;
+}
+fn ipam_result(spec: const PoolSpec&, slot: i64) -> u8[>..] {
+    if slot < 0 || slot >= spec.capacity || !valid_pool(spec) { return str(""); }
+    var result = str("{\"cniVersion\":\"1.0.0\",\"ips\":[");
+    for i in spec.count {
+        if i > 0 { result.push(44); }
+        var addr = spec.ranges[i];
+        let gw = subnet_text(addr, true);
+        let ip, _, _ = split_once(gw, 47);
+        addr.bytes[addr.size - 1] |= (slot + 2) as! u8;
+        addr.bytes[addr.size - 2] |= ((slot + 2) >> 8) as u8;
+        format(result, "{\"address\":\"", subnet_text(addr, false), "\",\"gateway\":\"", ip, "\"}");
+    }
+    format(result, "],\"routes\":[", spec.routes, "]}");
+    return result;
+}
+
+// Transaction over an immutable snapshot. The on-disk form is a scope header,
+// slot/owner records and a terminator, so a short read cannot free a lease.
+fn ipam_change(spec: const PoolSpec&, cmd: const u8[:], id: const u8[:], iface: const u8[:], prior: const u8[:], updated: u8[>..]&, reply: u8[>..]&) -> i64 {
+    if cmd != "ADD" && cmd != "DEL" && cmd != "CHECK" { return 27; }
+    if !safe_part(id, 128) || !safe_part(iface, 15) || !safe_part(spec.name, 128) { return 27; }
+    if !valid_pool(spec) { return 27; }
+    var header = str("KIP1 ", spec.name);
+    for i in spec.count {
+        let p = spec.ranges[i];
+        format(header, " ", subnet_text(p, false));
+    }
+    header.push(10);
+    var used:   bool[1024]     = [false; 1024];
+    var owners: u8[..144][>..] = [];
+    var next = str(header); var slot = -1;
+    let owner = str(id, " ", iface);
+    if prior.len > 0 {
+        if prior.len > 160000 || !starts_with(prior, header) || !ends_with(prior, "END\n") || prior.len < header.len + 4 { return 28; }
+        var records = prior[header.len..prior.len - 4];
+        while records.len > 0 {
+            let line, rest, terminated = split_once(records, 10);
+            let raw, who, has = split_once(line, 32);
+            let container, dev, pair = split_once(who, 32);
+            let n, ok = parse_int(raw);
+            if !terminated || !has || !pair || !ok || n < 0 || n >= spec.capacity || raw != str(n) || used[n] { return 28; }
+            if !safe_part(container, 128) || !safe_part(dev, 15) { return 28; }
+            for existing in owners { if existing[..] == who { return 28; } }
+            owners.push(who);
+            used[n] = true;
+            if who == owner[..] { slot = n; }
+            if cmd != "DEL" || who != owner[..] { format(next, line, "\n"); }
+            records = rest;
+        }
+    }
+    if cmd == "CHECK" && slot < 0 { return 29; }
+    if cmd == "ADD" && slot < 0 {
+        for i in spec.capacity { if !used[i] { slot = i; break; } }
+        if slot < 0 { return 30; }
+        format(next, slot, " ", owner, "\n");
+    }
+    next.append("END\n");
+    updated.clear(); updated.append(next);
+    reply.clear();
+    if cmd == "ADD" { reply.append(ipam_result(spec, slot)); }
+    return 0;
+}
+fn ipam_run(root: const u8[:], body: u8[:], cmd: const u8[:], id: const u8[:], iface: const u8[:], reply: u8[>..]&, wait_ms: i64 = 3000) -> i64 {
+    var spec = PoolSpec { .. };
+    if !ipam_spec(body, spec) || wait_ms < 0 || wait_ms > 30000 { return 27; }
+    if root.len == 0 || root.len > 3600 || contains(root, 0) || stat_kind(root, false) != 2 { return 31; }
+    let path = str(root, "/", spec.name, ".leases"); let lock = str(path, ".lock");
+    let until = clock_ns() + wait_ms * 1000000;
+    let token = str("pid-", getpid());
+    while !symlink(token, lock) {
+        if clock_ns() >= until { return 32; }
+        sleep_ms(2);
+    }
+    defer delete_file(lock);
+    var data = str(""); var result = str(""); var next = str("");
+    let kind = stat_kind(path, false);
+    if kind != 0 {
+        if kind != 1 || stat_size(path, false) > 160000 || !read_file(path, data) || data.len == 0 { return 31; }
+    }
+    let status = ipam_change(spec, cmd, id, iface, data, next, result);
+    if status != 0 { return status; }
+    if cmd != "CHECK" && data[..] != next[..] && (kind != 0 || cmd == "ADD") {
+        if !write_file_atomic(path, next) { return 31; }
+    }
+    reply.clear(); reply.append(result);
     return 0;
 }

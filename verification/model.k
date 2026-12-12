@@ -281,4 +281,44 @@ fn recovery_cases() {
         }
         law(index, expected, status == 0, post); index += 1;
     } } } } } }
+    // Two owners, two pool sizes, every four-step sequence of ADD/CHECK/DEL.
+    for pool in 2 {
+        let width = if pool == 0 { 30 } else { 29 };
+        var req = str("{\"name\":\"demo\",\"cniVersion\":\"1.0.0\",\"ipam\":{\"type\":\"k-ipam\",\"ranges\":[[{\"subnet\":\"10.1.0.0/", width, "\"}],[{\"subnet\":\"fd00::/126\"}]]}}");
+        var spec = container_network::PoolSpec { .. };
+        assert(container_network::ipam_spec(req, spec));
+        for trace in 1296 {
+            var current = str(""); var actual = false; var expected = false; var post = spec.capacity == pool + 1;
+            var code = trace; var slots: i64[2] = [-1; 2];
+            for step in 4 {
+                let owner = code % 2; let op = (code / 2) % 3; code = code / 6;
+                let command = if op == 0 { "ADD" } else if op == 1 { "CHECK" } else { "DEL" };
+                var want = 0;
+                if op == 0 && slots[owner] < 0 {
+                    let first = if slots[1 - owner] == 0 { 1 } else { 0 };
+                    if first > pool { want = 30; } else { slots[owner] = first; }
+                }
+                if op == 1 && slots[owner] < 0 { want = 29; }
+                if op == 2 { slots[owner] = -1; }
+                var next = str("prior"); var reply = str("saved");
+                let status = container_network::ipam_change(spec, command, str("id", owner), "eth0", current, next, reply);
+                actual = status == 0; expected = want == 0;
+                if status != want { post = false; }
+                if status == 0 {
+                    if op == 0 {
+                        let offset = slots[owner] + 2;
+                        let result = str("{\"cniVersion\":\"1.0.0\",\"ips\":[{\"address\":\"10.1.0.", offset, "/", width, "\",\"gateway\":\"10.1.0.1\"},{\"address\":\"fd00::", offset, "/126\",\"gateway\":\"fd00::1\"}],\"routes\":[]}");
+                        if reply[..] != result[..] { post = false; }
+                    } else if reply.len != 0 { post = false; }
+                    current.clear(); current.append(next);
+                } else if next[..] != "prior" || reply[..] != "saved" { post = false; }
+                for who in 2 {
+                    let marker = str(" id", who, " eth0\n");
+                    if (find(current, marker) >= 0) != (slots[who] >= 0) { post = false; }
+                    if slots[who] >= 0 && find(current, str("\n", slots[who], marker)) < 0 { post = false; }
+                }
+            }
+            law(index, expected, actual, post); index += 1;
+        }
+    }
 }

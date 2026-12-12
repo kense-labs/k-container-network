@@ -3,6 +3,7 @@ import net;
 import std;
 import container_network from "..";
 fn main() {
+    ipam_checks();
     subnet_checks();
     gateway_checks();
     stream_checks();
@@ -261,4 +262,44 @@ fn subnet_checks() {
     assert(container_network::decode_subnets("10.42.0.0/16", "10.42.1.253/30", "", "", "1500", "true", s) == 0 && s.subnet4[..] == "10.42.1.252/30");
     s.subnet4 = "10.42.0.1/24";
     assert(container_network::encode_subnets(s, data) == 25 && starts_with(data, "FLANNEL_IPV6_NETWORK="));
+}
+fn ipam_checks() {
+    var tmp = str(""); assert(temp_dir(tmp));
+    let root = str(tmp, "/ipam-", clock_ns()); assert(make_dir(root)); defer delete_dir(root);
+    let file = str(root, "/demo.leases"); let lock = str(file, ".lock");
+    var request = str("""
+    {"name":"demo","cniVersion":"1.0.0","ipam":{"type":"k-ipam","ranges":[[{"subnet":"10.0.0.0/30"}],[{"subnet":"fd00::/64"}]],"routes":[{"dst":"10.0.0.0/8"},{"dst":"fd00::/8"}]}}
+    """);
+    var reply = str("prior");
+    assert(container_network::ipam_run(root, request, "CHECK", "a", "eth0", reply) == 29 && reply[..] == "prior" && !file_exists(file));
+    assert(container_network::ipam_run(root, request, "DEL", "a", "eth0", reply) == 0 && !file_exists(file));
+    assert(container_network::ipam_run(root, request, "ADD", "a", "eth0", reply) == 0);
+    defer delete_file(file);
+    let expected = """
+    {"cniVersion":"1.0.0","ips":[{"address":"10.0.0.2/30","gateway":"10.0.0.1"},{"address":"fd00::2/64","gateway":"fd00::1"}],"routes":[{"dst":"10.0.0.0/8"},{"dst":"fd00::/8"}]}
+    """;
+    assert(reply[..] == expected);
+    var before = str(""); assert(read_file(file, before));
+    assert(container_network::ipam_run(root, request, "ADD", "a", "eth0", reply) == 0 && reply[..] == expected);
+    assert(container_network::ipam_run(root, request, "ADD", "b", "eth0", reply) == 30 && reply[..] == expected);
+    assert(container_network::ipam_run(root, request, "ADD", "a", "eth1", reply) == 30);
+    assert(container_network::ipam_run(root, request, "DEL", "a", "eth1", reply) == 0);
+    assert(container_network::ipam_run(root, request, "CHECK", "a", "eth0", reply) == 0);
+    assert(container_network::ipam_run(root, request, "ADD", "a", "../x", reply) == 27);
+    assert(symlink("held", lock));
+    assert(container_network::ipam_run(root, request, "DEL", "a", "eth0", reply, 0) == 32 && delete_file(lock));
+    var after = str(""); assert(read_file(file, after) && after[..] == before[..]);
+    for n in before.len {
+        assert(write_file_atomic(file, before[..n]));
+        assert(container_network::ipam_run(root, request, "ADD", "b", "eth0", reply) != 0);
+        after.clear(); assert(read_file(file, after) && after[..] == before[..n]);
+    }
+    assert(write_file_atomic(file, before));
+    assert(container_network::ipam_run(root, request, "DEL", "a", "eth0", reply) == 0);
+    assert(container_network::ipam_run(root, request, "DEL", "a", "eth0", reply) == 0);
+    assert(container_network::ipam_run(root, request, "ADD", "b", "eth0", reply) == 0 && reply[..] == expected);
+    var spec = container_network::PoolSpec { .. };
+    assert(container_network::ipam_spec(request, spec) && spec.capacity == 1);
+    var invalid = str("{\"name\":\"../x\",\"cniVersion\":\"1.0.0\",\"ipam\":{\"type\":\"k-ipam\",\"ranges\":[[{\"subnet\":\"10.0.0.0/24\"}]]}}");
+    assert(!container_network::ipam_spec(invalid, spec) && spec.name[..] == "demo");
 }
