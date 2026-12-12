@@ -32,3 +32,7 @@
 ## k-ipam
 
 [纯 K 测试](tests/e2e.k)校验真实文件读写、路由输出、重复分配、地址耗尽、接口隔离、锁冲突、逐字节截断、释放及复用。[有限域模型](verification/model.k)增加 2592 条四步历史，逐步核对两个所有者的租约、状态与响应。[验证结果](verification/README.md)记录两个上界和源代码反例。
+
+## k-flannel
+
+[端到端程序](tests/e2e.k)核对 K3s 默认网桥参数、每个截断位置、非法委托参数、错误的命名空间和网关、CHECK 原结果转发。[模型](verification/model.k)独立构造记录，验证双栈、开关、标识和异常情形。两组上界与源码变异结果见[验证记录](verification/README.md)。

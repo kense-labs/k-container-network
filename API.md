@@ -78,3 +78,13 @@ encode_subnets 以首个主机地址输出文件内容，save_subnets 在已有�
 - ipam_run(root, body, cmd, id, iface, reply, wait_ms) 在同一网络按容器和接口分配。网络名和容器 ID 限 128 字节，接口名限 15 字节。网络地址与首个主机地址保留，IPv4 广播地址保留。取各族均可用的首个空位，每网络最多 1024 个。重复 ADD 返回原地址，CHECK 核对租约，删除不存在的租约也成功。
 - 每个网络的前缀与顺序固定。更换前先停止调用并清空租约，再迁移账本。文件通过同目录原子替换写入，符号链接锁由所有写入者协作使用。进程异常退出残留的锁会阻止后续写入，需在确认没有写入者后由管理员处理。未提供自动垃圾回收、磁盘故障恢复或跨主机同步。
 - 成功返回 0，失败保持 reply。27 请求无效，28 账本损坏或作用域不一致，29 缺租约，30 地址耗尽，31 文件错误，32 获取锁超时。CNI 错误码为 100 加上述值。
+
+## k-flannel
+
+运行 `k build cmd/flannel.k -o build/k-flannel`。这是针对 Linux K3s 网桥配置的 CNI 1.0.0 元插件。支持 VERSION、ADD、CHECK、DEL。测试时将 k-flannel、k-ipam 和上游 bridge 放在 /opt/cni/bin，创建受信任的 /var/lib/cni/k-flannel 与 /var/lib/cni/k-ipam 目录，设置 CNI_PATH。每个网络使用独占地址池。
+
+- flannel_input 读取最多 65536 字节 JSON。type 为 k-flannel，delegate 支持 bridge 名称和 isGateway、isDefaultGateway、hairpinMode、forceAddress 四个布尔项。使用固定的 k-ipam 和 bridge。flannel_ranges 读取子网文件内容并恢复网络前缀，bridge_config 生成地址范围、集群路由、MTU 与地址转换配置。
+- flannel_run 从环境读取 CNI_COMMAND、CNI_CONTAINERID、CNI_IFNAME 和 CNI_NETNS。ADD 在调用 bridge 前保存规范记录，重复 ADD 被拒绝。即使上游调用失败也保留恢复记录，调用方按 CNI 生命周期执行 DEL。CHECK 要求 prevResult，校验地址族、子网、网关和接口后交给 bridge 核对。
+- CHECK 和 DEL 使用保存的计划，不依赖当前 subnet.env。非空命名空间路径必须与记录一致。DEL 仅在委托成功后移除记录，记录不存在时重复 DEL 成功。每个网络、容器、接口组合以符号链接互斥，进程异常退出遗留的锁需停止相关操作后人工核查。
+- 25 子网异常，32 锁不可用，33 请求错误，34 记录已存在，35 记录或身份错误，36 委托失败，37 超时或输出过长，38 网络结果不符，39 存储错误。CNI 错误码另加 100。固定路径 bridge 的等待上限为 15 秒，标准输出限 1 MiB。
+- 仅覆盖单网桥配置，每族一个子网。未实现完整 Flannel 守护进程、任意委托插件、运行时扩展参数、端口映射、带宽整形或旧版缓存迁移。
