@@ -1,10 +1,10 @@
-# model-check-design freeze: spec=Contract.tla config=Prefix.cfg at 2026-12-12T11:03Z
+# model-check-design freeze: spec=Contract.tla config=Prefix.cfg at 2026-12-12T17:19Z
 # Do not edit. Weakening any line needs the user's approval and a fresh judge (references/judge.md).
-inv d960481bca3bfe534d7ea7a0b84c1d7ded8e3af1bce554cb7fa8565187fff172 ContractHolds
-const Cases 335
-size Expected 9
-size Observed 9
-size PostOK 336
+inv 08874192c1efe288d5ea6374dfa26b89a78b0d7832729d04cc1762035a2c22cc ContractHolds
+const Cases 1391
+size Expected 268
+size Observed 268
+size PostOK 1392
 action Done
 action Evaluate
 deadlock on
