@@ -60,6 +60,7 @@ fn main() {
         law(1360 + i, i == 0, rc == 0, post && rc == (if i == 0 { 0 } else if i < 8 { 10 } else { 8 }));
     }
     stream_cases();
+    receipt_cases();
 }
 fn node(name: const u8[:], uid: const u8[:], subnet: const u8[:], via: const u8[:], backend: const u8[:]) -> u8[>..] {
     return str("{\"kind\":\"Node\",\"apiVersion\":\"v1\",\"metadata\":{\"name\":\"", name, "\",\"uid\":\"", uid, "\",\"resourceVersion\":\"rv-b\",\"annotations\":{\"flannel.alpha.coreos.com/kube-subnet-manager\":\"true\",\"flannel.alpha.coreos.com/backend-type\":\"", backend, "\",\"flannel.alpha.coreos.com/public-ip\":\"", via, "\"}},\"spec\":{\"podCIDR\":\"", subnet, "\"}}");
@@ -91,5 +92,31 @@ fn stream_cases() {
         var post = state.version[..] == "rv-a" && state.table.serial == 1 && state.count == 2 && found && dest.via[..] == "192.0.2.2";
         if allowed { post = state.version[..] == "rv-b" && state.table.serial == 2 && state.count == (if op == 1 { 1 } else { 2 }) && (if removed { !found } else { found && dest.via[..] == "192.0.2.3" }); }
         law(1392 + i, allowed, rc == 0, post && state.expired == (expired && !wrong && !stale));
+    }
+}
+
+fn receipt_cases() {
+    let rows = [container_network::Lease { "v4", "10.42.2.0/24", "192.0.2.2" }, container_network::Lease { "v6", "fd42:2::/64", "fd00::2" }];
+    for i in 512 {
+        let v = i % 2;
+        let add = (i & 2) == 0;
+        var request = str("");
+        assert(container_network::route_message(rows[v], 2, 7, add, request));
+        let error = (i & 4) != 0;
+        let capped = (i & 8) != 0;
+        var reply = str("\x24\x00\x00\x00\x02\x00\x00\x00\x07\x00\x00\x00\x11\x00\x00\x00");
+        if capped { reply[7] = 1; }
+        reply.append(if error { "\xef\xff\xff\xff" } else { "\x00\x00\x00\x00" });
+        if error && !capped { reply.append(request); } else { reply.append(request[..16]); }
+        reply[0] = reply.len as u8;
+        if (i & 16) != 0 { reply[8] = 6; }
+        if (i & 32) != 0 { reply[24] ^= 1; }
+        if (i & 64) != 0 { reply[0] ^= 1; }
+        if (i & 128) != 0 { reply[4] = 3; }
+        if (i & 256) != 0 { reply[16] = 1; reply[17] = 0; reply[18] = 0; reply[19] = 0; }
+        let rc = container_network::route_ack(request, reply);
+        let expected = if i >= 16 { 14 } else if error { -17 } else { 0 };
+        let format = request.len == (if v == 0 { 60 } else { 84 }) && request[4] == (if add { 24 } else { 25 }) && request[6] == 5 && request[7] == (if add { 6 } else { 0 }) && request[16] == (if v == 0 { 2 } else { 10 }) && request[17] == (if v == 0 { 24 } else { 64 });
+        law(1904 + i, expected == 0, rc == 0, format && rc == expected);
     }
 }

@@ -1,8 +1,10 @@
+import net;
 import std;
 import container_network from "..";
 fn main() {
     gateway_checks();
     stream_checks();
+    kernel_checks();
     let doc = """
     {"cniVersion":"1.0.0","interfaces":[{"name":"cni0"},{"name":"eth0","sandbox":"/run/netns/a"},{"name":"eth0","sandbox":"/run/netns/b"}],
     "ips":[{"interface":2,"address":"10.42.1.2/24"},{"interface":1,"address":"fd00::2/64","gateway":"fd00::1"},{"interface":1,"address":"10.42.0.2/24","gateway":"10.42.0.1"}]}
@@ -89,4 +91,41 @@ fn stream_checks() {
     assert(container_network::list_nodes(partial, "fd42::/16", "fd00::/64", "me", 3, state) == 13 && state.expired);
     assert(container_network::list_nodes(list, "fd42::/16", "fd00::/64", "me", 3, state) == 0 && !state.expired);
     assert(container_network::watch_nodes(4, "start+1", 410, error, state) == 410 && state.expired);
+}
+
+fn kernel_checks() {
+    let owner = container_network::Lease { "local", "10.42.1.0/24", "192.0.2.1" };
+    let routes = [container_network::Lease { "peer", "10.42.2.0/24", "192.0.2.2" }];
+    var table = container_network::GatewayTable { .. };
+    assert(container_network::replace_gateways(1, "10.42.0.0/16", "192.0.2.0/24", owner, routes, table) == 0);
+    let golden = "\x3c\x00\x00\x00\x18\x00\x05\x06\x01\x00\x00\x00\x00\x00\x00\x00\x02\x18\x00\x00\xfe\xf2\x00\x01\x00\x00\x00\x00\x08\x00\x01\x00\x0a\x2a\x02\x00\x08\x00\x05\x00\xc0\x00\x02\x02\x08\x00\x04\x00\x02\x00\x00\x00\x08\x00\x06\x00\x92\x10\x00\x00";
+    var wire = str("");
+    assert(container_network::route_message(routes[0], 2, 1, true, wire) && wire[..] == golden);
+    let ack = str("\x24\x00\x00\x00\x02\x00\x00\x01\x01\x00\x00\x00\x12\x00\x00\x00\x00\x00\x00\x00", golden[..16]);
+    let error = str("\x50\x00\x00\x00\x02\x00\x00\x00\x01\x00\x00\x00\x12\x00\x00\x00\xef\xff\xff\xff", golden);
+    assert(container_network::route_ack(golden, ack) == 0 && container_network::route_ack(golden, error) == -17);
+    for i in error.len { assert(container_network::route_ack(golden, error[..i]) == 14); }
+    let l = net::listen_tcp("127.0.0.1", 0); assert(l > 0); defer net::close(l);
+    for i in 4 {
+        let fd = net::connect_tcp("127.0.0.1", net::local_port(l), 1000);
+        let peer = net::accept(l, 1000); assert(fd > 0 && peer > 0);
+        defer net::close(fd); defer net::close(peer);
+        assert(net::set_timeout(peer, 500, 500));
+        if i == 0 { assert(net::write_all(peer, ack)); }
+        if i == 1 { assert(net::write_all(peer, error)); }
+        if i == 2 { var altered = str(ack); altered[8] = 2; assert(net::write_all(peer, altered)); }
+        var state = container_network::KernelRoutes { .. };
+        let code = container_network::sync_routes(fd, 2, 100, table, state);
+        let expected = if i == 0 { 0 } else if i == 1 { -17 } else { 14 };
+        assert(code == expected && state.uncertain == (i >= 2) && state.sequence == 1);
+        assert(state.count == (if i == 0 { 1 } else { 0 }) && state.committed == state.count);
+        var sent = str("");
+        while sent.len < 60 { assert(net::read(peer, sent, 60) > 0); }
+        assert(sent[..] == golden);
+        var again = table;
+        again.serial = 2;
+        if i >= 2 { assert(container_network::sync_routes(fd, 2, 100, again, state) == 14); }
+        if i == 0 { assert(container_network::sync_routes(fd, 2, 100, again, state) == 0 && state.committed == 2); }
+        assert(state.sequence == 1 && net::poll_read(peer, 10) == 0);
+    }
 }

@@ -1,5 +1,7 @@
 namespace container_network;
 import std;
+import net;
+import binary;
 import json;
 import .internal.network_val;
 import .internal.cni_ip;
@@ -330,4 +332,98 @@ fn watch_nodes(expected: i64, cursor: const u8[:], status: i64, body: u8[:], out
     }
     if count == 0 { return 11; }
     return publish_nodes(out.table.cluster, out.table.link, out.table.local.node, next, out);
+}
+
+// Linux little-endian NETLINK_ROUTE. One owner, dedicated connected socket,
+// one outstanding request. Do not adopt or replace an existing kernel route.
+struct KernelRoutes {
+    serial:  i64      = 0, committed: i64 = 0, sequence: i64 = 0, device: i64 = 0,
+    cluster: u8[..64] = "", link: u8[..64] = "", owner: u8[..253] = "",
+    count:   i64      = 0, installed: Lease[64] = [Lease { .. }; 64], uncertain: bool = false,
+}
+fn route_message(row: const Lease&, device: i64, sequence: i64, add: bool, out: u8[>..]&) -> bool {
+    if device < 1 || device > 2147483647 || sequence < 1 || sequence > 4294967295 || out.len != 0 { return false; }
+    var dst = Prefix { .. };
+    var hop: u8[16] = [0; 16];
+    if !prefix(row.subnet, dst) || cni_ip::parse(row.via, hop) != dst.size { return false; }
+    let n = dst.size;
+    binary::write_u32le(out, (52 + 2 * n) as u32);
+    binary::write_u16le(out, if add { 24 } else { 25 });
+    binary::write_u16le(out, if add { 0x605 } else { 5 });
+    binary::write_u32le(out, sequence as u32);
+    binary::write_u32le(out, 0);
+    out.push(if n == 4 { 2 } else { 10 }); out.push(dst.bits as u8);
+    out.append("\x00\x00\xfe\xf2\x00\x01\x00\x00\x00\x00");
+    binary::write_u16le(out, (4 + n) as u16); binary::write_u16le(out, 1); out.append(dst.bytes[..n]);
+    binary::write_u16le(out, (4 + n) as u16); binary::write_u16le(out, 5); out.append(hop[..n]);
+    binary::write_u16le(out, 8); binary::write_u16le(out, 4); binary::write_u32le(out, device as u32);
+    binary::write_u16le(out, 8); binary::write_u16le(out, 6); binary::write_u32le(out, 4242);
+    return true;
+}
+// 14 means no reliable acknowledgement. Negative results are Linux errno.
+fn route_ack(request: const u8[:], reply: const u8[:]) -> i64 {
+    if (request.len != 60 && request.len != 84) || reply.len < 36 || binary::u32le(request, 0) != request.len || binary::u32le(reply, 0) != reply.len || binary::u16le(reply, 4) != 2 { return 14; }
+    if reply[8..12] != request[8..12] || reply[20..36] != request[..16] { return 14; }
+    let flags = binary::u16le(reply, 6);
+    let err, ok = binary::read_i32le(reply, 16);
+    if !ok || err > 0 || err < -4095 || (flags != 0 && flags != 256) { return 14; }
+    if flags == 256 || err == 0 {
+        if reply.len != 36 { return 14; }
+    } else if reply[20..] != request { return 14; }
+    return err;
+}
+fn send_route(handle: i64, ms: i32, row: const Lease&, add: bool, state: KernelRoutes&) -> i64 {
+    var req = str("");
+    if !route_message(row, state.device, state.sequence + 1, add, req) { return 15; }
+    state.sequence += 1;
+    state.uncertain = true;
+    if net::write(handle, req) != req.len || net::poll_read(handle, ms) != 1 { return 14; }
+    var reply = str("");
+    if net::read(handle, reply, 65536) <= 0 { return 14; }
+    let rc = route_ack(req, reply);
+    if rc != 14 { state.uncertain = false; }
+    return rc;
+}
+fn includes_route(rows: const Lease[:], target: const Lease&) -> bool {
+    for item in rows {
+        if item.subnet[..] == target.subnet[..] && item.via[..] == target.via[..] { return true; }
+    }
+    return false;
+}
+fn sync_routes(handle: i64, device: i64, ms: i32, table: const GatewayTable&, state: KernelRoutes&) -> i64 {
+    if state.uncertain { return 14; }
+    if table.serial <= state.serial { return 6; }
+    if handle <= 0 || device < 1 || device > 2147483647 || ms < 1 || ms > 60000 || table.count < 0 || table.count > 64 || state.count < 0 || state.count > 64 || state.sequence < 0 || state.sequence > 4294967295 - 128 { return 15; }
+    if state.serial != 0 && (state.device != device || state.cluster[..] != table.cluster[..] || state.link[..] != table.link[..] || state.owner[..] != table.local.node[..]) { return 8; }
+    var checked = GatewayTable { .. };
+    let rows = table.rows[..table.count];
+    let valid = replace_gateways(table.serial, table.cluster, table.link, table.local, rows, checked);
+    if valid != 0 { return valid; }
+    if !net::set_timeout(handle, ms, ms) { return 15; }
+    state.device = device;
+    state.cluster = table.cluster;
+    state.link = table.link;
+    state.owner = table.local.node;
+    state.serial = table.serial;
+    var i = state.count;
+    while i > 0 {
+        i -= 1;
+        let row = state.installed[i];
+        if includes_route(rows, row) { continue; }
+        let rc = send_route(handle, ms, row, false, state);
+        if rc != 0 { return rc; }
+        state.count -= 1;
+        state.installed[i] = state.installed[state.count];
+        state.installed[state.count] = Lease { .. };
+    }
+    for row in rows {
+        if includes_route(state.installed[..state.count], row) { continue; }
+        let rc = send_route(handle, ms, row, true, state);
+        if rc != 0 { return rc; }
+        state.installed[state.count] = row;
+        state.count += 1;
+    }
+    for j in table.count { state.installed[j] = rows[j]; }
+    state.committed = table.serial;
+    return 0;
 }
