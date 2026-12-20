@@ -4,20 +4,20 @@ import std;
 import os;
 import json;
 
-let KIND_NULL: i32  = 0;
-let KIND_BOOL: i32  = 1;
-let KIND_INT: i32   = 2;
+let KIND_NULL:  i32 = 0;
+let KIND_BOOL:  i32 = 1;
+let KIND_INT:   i32 = 2;
 let KIND_FLOAT: i32 = 3;
-let KIND_STR: i32   = 4;
-let KIND_ARR: i32   = 5;
-let KIND_OBJ: i32   = 6;
+let KIND_STR:   i32 = 4;
+let KIND_ARR:   i32 = 5;
+let KIND_OBJ:   i32 = 6;
 
-let STYLE_PLAIN: i32   = 0;
-let STYLE_SINGLE: i32  = 1;
-let STYLE_DOUBLE: i32  = 2;
+let STYLE_PLAIN:   i32 = 0;
+let STYLE_SINGLE:  i32 = 1;
+let STYLE_DOUBLE:  i32 = 2;
 let STYLE_LITERAL: i32 = 3;
-let STYLE_FOLDED: i32  = 4;
-let STYLE_FLOW: i32    = 5;
+let STYLE_FOLDED:  i32 = 4;
+let STYLE_FLOW:    i32 = 5;
 
 struct Str {
     off: i64 = 0,
@@ -25,28 +25,28 @@ struct Str {
 }
 
 struct Val {
-    kind: i32 = 0,
-    style: i32 = 0,
-    bval: bool = false,
-    ival: i64 = 0,
-    fval: f64 = 0.0,
-    sval: Str = Str { .. },
-    first: i64 = -1,
-    last: i64 = -1,
-    count: i64 = 0,
-    line: i32 = 0,
-    col: i32 = 0,
+    kind:  i32  = 0,
+    style: i32  = 0,
+    bval:  bool = false,
+    ival:  i64  = 0,
+    fval:  f64  = 0.0,
+    sval:  Str  = Str { .. },
+    first: i64  = -1,
+    last:  i64  = -1,
+    count: i64  = 0,
+    line:  i32  = 0,
+    col:   i32  = 0,
 }
 
 struct Entry {
-    key: Str = Str { .. },
-    val: i64 = -1,
+    key:  Str = Str { .. },
+    val:  i64 = -1,
     next: i64 = -1,
 }
 
 root struct Pool {
-    buf: u8[>..] = [],
-    vals: Val[>..] = [],
+    buf:     u8[>..]    = [],
+    vals:    Val[>..]   = [],
     entries: Entry[>..] = [],
 }
 
@@ -569,7 +569,7 @@ recursive fn to_json_rec(p: const Pool&, id: i64, out: u8[>..]&, indent: i64, de
         } else {
             // Selection-emit keys in ascending byte order (matching Go encoding/json)
             // without keeping growable locals across recursive calls.
-            var emitted: i64 = 0;
+            var emitted:  i64 = 0;
             var last_eid: i64 = -1;
             while emitted < v.count {
                 var best_eid: i64 = -1;
@@ -622,7 +622,7 @@ fn to_json(p: const Pool&, id: i64, out: u8[>..]&, indent: i64 = 0, sorted_keys:
 // ---- JSON parser directly into ValPool ----
 
 struct JsonState {
-    pos: i64 = 0,
+    pos:     i64 = 0,
     err_pos: i64 = -1,
     err_msg: Str = Str { .. },
 }
@@ -953,9 +953,9 @@ fn remove_all(root_path: const u8[:]) -> bool {
     let rk = stat_kind(root_path, false);
     if rk == 0 { return true; }
     if rk != 2 { return delete_file(root_path); }
-    var text: u8[>..] = [];
-    var starts: i64[>..<] = [];
-    var lens: i64[>..<] = [];
+    var text:    u8[>..]    = [];
+    var starts:  i64[>..<]  = [];
+    var lens:    i64[>..<]  = [];
     var visited: bool[>..<] = [];
     let s0 = text.len;
     text.append(root_path);
