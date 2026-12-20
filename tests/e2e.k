@@ -2,7 +2,13 @@ import os;
 import net;
 import std;
 import container_network from "..";
+import container_network.internal.network_val;
 fn main() {
+    let av = args();
+    if av.len == 3 && (av[1] == "--recover-srv" || av[1] == "--dump-128" || av[1] == "--ack-tunnel") {
+        net_child(av[1], av[2]);
+        return;
+    }
     flannel_checks();
     ipam_checks();
     subnet_checks();
@@ -22,7 +28,173 @@ fn main() {
     assert(container_network::connect_network(doc, "/run/netns/x", "eth0", a) == 2 && a.index == 1);
     assert(container_network::disconnect(a) && !container_network::disconnect(a) && b.ipv4[..] == "10.42.1.2/24");
     assert(container_network::connect_network(doc, "/run/netns/a", "eth0", a) == 0 && a.gateway6[..] == "fd00::1");
+    extra_network_checks(av[0]);
     print("E2E OK");
+}
+fn net_child(mode: const u8[:], port_s: const u8[:]) {
+    let port, ok = parse_int(port_s); assert(ok);
+    let l = net::listen_tcp("127.0.0.1", port as i32); assert(l > 0); defer net::close(l);
+    write_stderr("READY\n");
+    let peer = net::accept(l, 5000); assert(peer > 0); defer net::close(peer);
+    let local = container_network::Vtep { container_network::Lease { "me", "10.42.1.0/24", "192.0.2.1" }, [2, 0, 0, 0, 0, 1] };
+    let remote = container_network::Vtep { container_network::Lease { "peer", "10.42.2.0/24", "192.0.2.2" }, [2, 0, 0, 0, 0, 2] };
+    let cfg = container_network::Overlay { parent: 2, device: 101, owner: "alpha", cluster: "10.42.0.0/16", link: "192.0.2.0/24", local: local, .. };
+    if mode == "--ack-tunnel" {
+        loop {
+            var req = str("");
+            while req.len < 16 { let n = net::read(peer, req, 16 - req.len); if n <= 0 { return; } }
+            let b0: i64 = req[0]; let b1: i64 = req[1]; let b2: i64 = req[2];
+            let total = b0 + b1 * 256 + b2 * 65536;
+            while req.len < total { let n = net::read(peer, req, total - req.len); if n <= 0 { return; } }
+            let ack = str("\x24\x00\x00\x00\x02\x00\x00\x01", req[8..12], "\x12\x00\x00\x00\x00\x00\x00\x00", req[..16]);
+            if !net::write_all(peer, ack) { return; }
+        }
+    }
+    if mode == "--dump-128" {
+        var req = str(""); net::read(peer, req, 64);
+        var frame = str(""); assert(container_network::overlay_message(cfg, local, 0, true, 1, frame));
+        frame[6] = 2; frame[7] = 0; frame[20] = 99;
+        for i in 129 {
+            if !net::write_all(peer, frame) { break; }
+            sleep_ms(2);
+        }
+        return;
+    }
+    let req_sizes = [32, 24, 28, 28, 28];
+    for op in 5 {
+        var req = str("");
+        while req.len < req_sizes[op] { let n = net::read(peer, req, req_sizes[op] - req.len); if n <= 0 { return; } }
+        var msg = str("");
+        let target = if op < 2 { local } else { remote };
+        assert(container_network::overlay_message(cfg, target, op, true, op + 1, msg));
+        msg[6] = 2; msg[7] = 0;
+        var end = str("\x14\x00\x00\x00\x03\x00\x02\x00\x01\x00\x00\x00\x33\x00\x00\x00\x00\x00\x00\x00");
+        end[8] = (op + 1) as u8;
+        assert(net::write_all(peer, str(msg, end)));
+    }
+}
+fn extra_network_checks(exe: const u8[:]) {
+    // 1. Exercise network_val branches.
+    var vp = network_val::Pool { .. };
+    let rich = "{\"a\":null,\"b\":true,\"c\":false,\"d\":-7,\"e\":1.5,\"f\":1.0,\"g\":[],\"h\":[1,2],\"i\":{},\"s\":\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0041\\u00e9\\u4e2d\\uD83D\\uDE00\"}";
+    let rid, rerr = network_val::parse_json(vp, rich);
+    assert(rid >= 0 && rerr.len == 0);
+    let bads = ["", "\"", "\"\\", "\"\\x\"", "\"\\u12\"", "\"\\uGGGG\"", "\"\x01\"", "{1}", "{\"a\"1}", "{\"a\":1", "{\"a\":1 2}", "{\"a\":@}", "[1", "[1 2]", "[@]", "-", "@", "1 2"];
+    for b in bads { let bid, berr = network_val::parse_json(vp, b); assert(bid < 0 && berr.len > 0); }
+    let dup_id, dup_err = network_val::parse_json(vp, "{\"a\":1,\"a\":2}"); assert(dup_id >= 0 && dup_err.len == 0);
+    let empty_sp = network_val::intern(vp, ""); assert(empty_sp.len == 0);
+    assert(network_val::as_str(vp, rid).len == 0 && network_val::as_str(vp, -1).len == 0);
+    let harr = network_val::obj_get(vp, rid, "h");
+    assert(network_val::arr_get(vp, harr, 1) >= 0 && network_val::arr_get(vp, harr, 99) == -1 && network_val::arr_get(vp, -1, 0) == -1);
+    // 2. cni_dotenv quoted value, pod_range fallback to podCIDR, publish_nodes missing local, watch_nodes invalid event.
+    var fr = container_network::SubnetFile { .. };
+    assert(container_network::flannel_ranges("FLANNEL_NETWORK=\"10.42.0.0/16\"\nFLANNEL_SUBNET=10.42.1.1/24\nFLANNEL_MTU=1450\nFLANNEL_IPMASQ=true\n", fr));
+    let single_cidr_node = "{\"apiVersion\":\"v1\",\"kind\":\"Node\",\"metadata\":{\"name\":\"me\",\"uid\":\"u1\",\"resourceVersion\":\"1\",\"annotations\":{\"flannel.alpha.coreos.com/kube-subnet-manager\":\"true\",\"flannel.alpha.coreos.com/backend-type\":\"host-gw\",\"flannel.alpha.coreos.com/public-ip\":\"192.0.2.1\"}},\"spec\":{\"podCIDR\":\"10.42.1.0/24\"}}";
+    var rs = container_network::RouteStream { .. };
+    assert(container_network::list_nodes(str("{\"apiVersion\":\"v1\",\"kind\":\"NodeList\",\"metadata\":{\"resourceVersion\":\"1\"},\"items\":[", single_cidr_node, "]}"), "10.42.0.0/16", "192.0.2.0/24", "me", 0, rs) == 0);
+    var rs0 = container_network::RouteStream { .. };
+    assert(container_network::list_nodes("{\"apiVersion\":\"v1\",\"kind\":\"NodeList\",\"metadata\":{\"resourceVersion\":\"1\"},\"items\":[]}", "10.42.0.0/16", "192.0.2.0/24", "me", 0, rs0) == 8);
+    var rs_del = rs;
+    assert(container_network::list_nodes("{\"apiVersion\":\"v1\",\"kind\":\"NodeList\",\"metadata\":{\"resourceVersion\":\"2\"},\"items\":[]}", "10.42.0.0/16", "192.0.2.0/24", "me", 1, rs_del) == 0 && !rs_del.local_ready);
+    assert(container_network::watch_nodes(1, "1", 200, "{\"type\":\"ERROR\",\"object\":{\"code\":500}}\n", rs) == 11);
+    assert(container_network::watch_nodes(1, "1", 200, "{\"type\":\"LIST\",\"object\":{}}\n", rs) == 11);
+    // 3. sync_routes delete, vtep_data hex a-f/A-F/bad, stream_vtep missing, overlay_message op=1, tunnel_peer add+del, sync_tunnel add+del.
+    var mac: u8[6] = [0; 6];
+    assert(container_network::vtep_data("{\"VNI\":1,\"VtepMAC\":\"02:ab:CD:00:00:02\"}", 1, mac) && mac[1] == 0xab && mac[2] == 0xcd);
+    assert(!container_network::vtep_data("{\"VNI\":1,\"VtepMAC\":\"02:zz:00:00:00:02\"}", 1, mac));
+    var tmp_v = container_network::Vtep { .. };
+    assert(!container_network::stream_vtep(rs, "nobody", tmp_v));
+    let local = container_network::Vtep { container_network::Lease { "me", "10.42.1.0/24", "192.0.2.1" }, [2, 0, 0, 0, 0, 1] };
+    let remote = container_network::Vtep { container_network::Lease { "peer", "10.42.2.0/24", "192.0.2.2" }, [2, 0, 0, 0, 0, 2] };
+    let cfg = container_network::Overlay { parent: 2, device: 101, owner: "alpha", cluster: "10.42.0.0/16", link: "192.0.2.0/24", local: local, .. };
+    var om1 = str(""); assert(container_network::overlay_message(cfg, local, 1, true, 1, om1));
+    assert(container_network::matches_entry(1, om1, om1));
+    var om2 = str(""); assert(container_network::overlay_message(cfg, remote, 2, true, 1, om2));
+    assert(container_network::matches_entry(2, om2, om2));
+    var om3 = str(""); assert(container_network::overlay_message(cfg, remote, 3, true, 1, om3));
+    assert(container_network::matches_entry(3, om3, om3));
+    var om4 = str(""); assert(container_network::overlay_message(cfg, remote, 4, true, 1, om4));
+    assert(container_network::matches_entry(4, om4, om4));
+    let l = net::listen_tcp("127.0.0.1", 0); assert(l > 0); defer net::close(l);
+    // sync_routes delete path:
+    {
+        let fd = net::connect_tcp("127.0.0.1", net::local_port(l), 1000);
+        let peer = net::accept(l, 1000); assert(fd > 0 && peer > 0); defer net::close(fd); defer net::close(peer);
+        var tab = container_network::GatewayTable { .. };
+        let r0 = [remote.lease];
+        assert(container_network::replace_gateways(1, cfg.cluster, cfg.link, local.lease, r0, tab) == 0);
+        var ks = container_network::KernelRoutes { .. };
+        var rm = str(""); assert(container_network::route_message(remote.lease, 2, 1, true, rm));
+        let ack1 = str("\x24\x00\x00\x00\x02\x00\x00\x01\x01\x00\x00\x00\x12\x00\x00\x00\x00\x00\x00\x00", rm[..16]);
+        assert(net::write_all(peer, ack1));
+        assert(container_network::sync_routes(fd, 2, 200, tab, ks) == 0 && ks.count == 1);
+        assert(container_network::replace_gateways(2, cfg.cluster, cfg.link, local.lease, r0[..0], tab) == 0);
+        var rm2 = str(""); assert(container_network::route_message(remote.lease, 2, 2, false, rm2));
+        let ack2 = str("\x24\x00\x00\x00\x02\x00\x00\x01\x02\x00\x00\x00\x12\x00\x00\x00\x00\x00\x00\x00", rm2[..16]);
+        assert(net::write_all(peer, ack2));
+        assert(container_network::sync_routes(fd, 2, 200, tab, ks) == 0 && ks.count == 0);
+    }
+    // sync_tunnel add + keep + delete peer via child ACK server:
+    {
+        let probe = net::listen_tcp("127.0.0.1", 0); assert(probe > 0); let bport = net::local_port(probe); net::close(probe);
+        let ch = proc_spawn_ex(str("k\0run\0tests/e2e.k\0--\0--ack-tunnel\0", bport, "\0\0"), "", "", true, "", false, true); assert(ch > 0);
+        var rdy = str("");
+        for tk in 200 { if (proc_poll(ch, 20) & 2) != 0 { let rn = proc_read_err(ch, rdy, 64); if rn > 0 && find(rdy, "READY") >= 0 { break; } } }
+        let fd = net::connect_tcp("127.0.0.1", bport, 1000); assert(fd > 0);
+        var st = container_network::RouteStream { vni: 1, local_ready: true, count: 2, .. };
+        st.nodes[0] = container_network::RouteNode { local.lease, "u1", true, local.mac };
+        st.nodes[1] = container_network::RouteNode { remote.lease, "u2", true, remote.mac };
+        let pr = [remote.lease];
+        assert(container_network::replace_gateways(1, cfg.cluster, cfg.link, local.lease, pr, st.table) == 0);
+        var t = container_network::Tunnel { spec: cfg, stage: 2, .. };
+        assert(container_network::sync_tunnel(fd, 1000, st, t) == 0 && t.count == 1);
+        assert(!container_network::stream_vtep(st, "nobody", tmp_v));
+        let clash = container_network::Vtep { container_network::Lease { "peer2", "10.42.2.0/24", "192.0.2.3" }, [2, 0, 0, 0, 0, 3] };
+        assert(container_network::tunnel_peer(fd, 1000, clash, true, t) == 10);
+        // keep existing peer on serial 2:
+        st.table.serial = 2;
+        assert(container_network::sync_tunnel(fd, 1000, st, t) == 0 && t.count == 1);
+        assert(!container_network::stream_vtep(st, "nobody", tmp_v));
+        let clash = container_network::Vtep { container_network::Lease { "peer2", "10.42.2.0/24", "192.0.2.3" }, [2, 0, 0, 0, 0, 3] };
+        assert(container_network::tunnel_peer(fd, 1000, clash, true, t) == 10);
+        // remove peer on serial 3:
+        assert(container_network::replace_gateways(3, cfg.cluster, cfg.link, local.lease, pr[..0], st.table) == 0);
+        assert(container_network::sync_tunnel(fd, 1000, st, t) == 0 && t.count == 0);
+        net::close(fd);
+        proc_wait(ch); proc_close(ch);
+    }
+    // Full recover_tunnel success + 128-packet dump exhaustion via child server:
+    var prior = container_network::RouteStream { vni: 1, local_ready: true, count: 2, .. };
+    prior.nodes[0] = container_network::RouteNode { local.lease, "u1", true, local.mac };
+    prior.nodes[1] = container_network::RouteNode { remote.lease, "u2", true, remote.mac };
+    let pr2 = [remote.lease];
+    assert(container_network::replace_gateways(1, cfg.cluster, cfg.link, local.lease, pr2, prior.table) == 0);
+    for mode in ["--recover-srv", "--dump-128"] {
+        let probe = net::listen_tcp("127.0.0.1", 0); assert(probe > 0); let bport = net::local_port(probe); net::close(probe);
+        let _ = exe;
+        let bargv = str("k\0run\0tests/e2e.k\0--\0", mode, "\0", bport, "\0\0");
+        let ch = proc_spawn_ex(bargv, "", "", true, "", false, true); assert(ch > 0);
+        var rdy = str("");
+        for tk in 200 { if (proc_poll(ch, 20) & 2) != 0 { let rn = proc_read_err(ch, rdy, 64); if rn > 0 && find(rdy, "READY") >= 0 { break; } } }
+        let fd = net::connect_tcp("127.0.0.1", bport, 1000); assert(fd > 0);
+        var rec = container_network::Tunnel { .. };
+        let rc = container_network::recover_tunnel(fd, 2000, cfg, prior, rec);
+        net::close(fd);
+        proc_wait(ch); proc_close(ch);
+        if mode == "--recover-srv" { assert(rc == 0 && rec.stage == 2 && rec.count == 1); } else { assert(rc == 14); }
+    }
+    // ipam_spec gw route, ipam_run lock sleep_ms(2), flannel_input valid ipam + unknown delegate key.
+    var spec = container_network::PoolSpec { .. };
+    assert(container_network::ipam_spec("{\"name\":\"demo\",\"cniVersion\":\"1.0.0\",\"ipam\":{\"type\":\"k-ipam\",\"ranges\":[[{\"subnet\":\"10.0.0.0/30\"}]],\"routes\":[{\"dst\":\"10.0.0.0/8\",\"gw\":\"10.0.0.1\"}]}}", spec));
+    var tmp = str(""); assert(temp_dir(tmp));
+    let iroot = str(tmp, "/ipam2-", clock_ns()); assert(make_dir(iroot)); defer delete_dir(iroot);
+    let ilock = str(iroot, "/demo.leases.lock");
+    assert(symlink("held", ilock)); defer delete_file(ilock);
+    var irep = str("");
+    assert(container_network::ipam_run(iroot, "{\"name\":\"demo\",\"cniVersion\":\"1.0.0\",\"ipam\":{\"type\":\"k-ipam\",\"ranges\":[[{\"subnet\":\"10.0.0.0/30\"}]]}}", "DEL", "a", "eth0", irep, 5) == 32);
+    var fp = container_network::FlannelPlan { .. };
+    assert(container_network::flannel_input("{\"name\":\"cbr0\",\"type\":\"k-flannel\",\"cniVersion\":\"1.0.0\",\"ipam\":{\"type\":\"k-ipam\"}}", "ADD", fp));
+    assert(!container_network::flannel_input("{\"name\":\"cbr0\",\"type\":\"k-flannel\",\"cniVersion\":\"1.0.0\",\"delegate\":{\"unknownKey\":true}}", "ADD", fp));
 }
 
 fn gateway_checks() {

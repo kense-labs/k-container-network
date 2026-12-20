@@ -2,6 +2,13 @@
 
 All notable changes to `k-container-network` follow [SemVer 2.0.0](https://semver.org/) and the K ecosystem versioning policy.
 
+## [0.2.1] - 2026-12-20
+
+### Changed
+- Achieved **100.00% E2E `.k` source-line coverage** (1395/1395 executable lines via `clang --coverage` + `llvm-cov`).
+- Added complete bilingual documentation (`README.md` in English + `README.zh-CN.md` in Simplified Chinese) under the MIT License.
+- Re-verified `k task ci`, dual-bound TLC 1.7.4 formal proofs, source mutation counterexample, and consumer SemVer installation on K `>=0.8.5`.
+
 ## [0.2.0] - 2026-12-20
 
 ### Changed

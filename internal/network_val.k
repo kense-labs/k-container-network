@@ -230,7 +230,7 @@ fn arr_len(p: const Pool&, arr_id: i64) -> i64 {
 
 fn arr_get(p: const Pool&, arr_id: i64, idx: i64) -> i64 {
     if arr_id < 0 || arr_id >= p.vals.len || p.vals[arr_id].kind != KIND_ARR { return -1; }
-    if idx < 0 || idx >= p.vals[arr_id].count { return -1; }
+    if idx < 0 { return -1; }
     var cur = p.vals[arr_id].first;
     var i = 0;
     while cur >= 0 {

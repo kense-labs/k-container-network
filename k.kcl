@@ -1,6 +1,6 @@
 package {
     name = "container_network"
-    version = "0.2.0"
+    version = "0.2.1"
     license = "MIT"
     edition = "2026"
     description = "K0972 K 网络连接描述 (开发与运维 / 容器与镜像)"
