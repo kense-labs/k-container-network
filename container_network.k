@@ -61,7 +61,7 @@ fn connect_network(result: const u8[:], sandbox: const u8[:], name: const u8[:],
     if next.ipv4.len == 0 && next.ipv6.len == 0 { return 3; }
     out = next; return 0;
 }
-fn disconnect(out: Attachment&) -> bool { if out.index < 0 { return false; } out = Attachment { .. }; return true; }
+inline fn disconnect(out: Attachment&) -> bool { if out.index < 0 { return false; } out = Attachment { .. }; return true; }
 
 // A full host-gw snapshot is scoped to one cluster range and one L2 link.
 // Callers serialize publication and use a new table when either scope changes.
@@ -72,7 +72,7 @@ struct GatewayTable {
     rows:     Lease[64]  = [Lease { .. }; 64],
     networks: Prefix[64] = [Prefix { .. }; 64],
 }
-fn bit(addr: const u8[:], i: i64) -> bool {
+inline fn bit(addr: const u8[:], i: i64) -> bool {
     return (addr[i / 8] & ((128 >> (i % 8)) as u8)) != 0;
 }
 fn prefix(text: const u8[:], out: Prefix&) -> bool {
@@ -167,7 +167,7 @@ fn unique_object(obj: json::Node?) -> bool {
     }
     return true;
 }
-fn value(obj: json::Node?, key: const u8[:]) -> const u8[:] {
+inline fn value(obj: json::Node?, key: const u8[:]) -> const u8[:] {
     let s, ok = json::as_string(json::member(obj, key));
     return if ok { s } else { "" };
 }
@@ -457,7 +457,7 @@ struct Tunnel {
     spec:   Overlay = Overlay { .. }, sequence: i64 = 0, uncertain: bool = false,
     stage:  i64     = 0, count: i64 = 0, peers: Vtep[64] = [Vtep { .. }; 64], steps: i64[64] = [0; 64],
 }
-fn unicast_mac(mac: const u8[:]) -> bool {
+inline fn unicast_mac(mac: const u8[:]) -> bool {
     return mac.len == 6 && (mac[0] & 1) == 0 && mac != "\x00\x00\x00\x00\x00\x00";
 }
 fn overlay_valid(cfg: const Overlay&) -> bool {
@@ -480,7 +480,7 @@ fn attribute(buf: u8[>..]&, kind: u16, data: const u8[:]) {
     buf.append(data);
     while buf.len % 4 != 0 { buf.push(0); }
 }
-fn number_attr(buf: u8[>..]&, kind: u16, n: i64) {
+inline fn number_attr(buf: u8[>..]&, kind: u16, n: i64) {
     binary::write_u16le(buf, 8); binary::write_u16le(buf, kind); binary::write_u32le(buf, n as u32);
 }
 // Operations in install order: link, address, FDB, neighbour, on-link route.
@@ -851,7 +851,7 @@ fn recover_tunnel(fd: i64, ms: i32, cfg: const Overlay&, prior: const RouteStrea
     return 0;
 }
 
-fn same_lease(a: const Lease&, b: const Lease&) -> bool {
+inline fn same_lease(a: const Lease&, b: const Lease&) -> bool {
     return a.node[..] == b.node[..] && a.subnet[..] == b.subnet[..] && a.via[..] == b.via[..];
 }
 
@@ -903,7 +903,7 @@ fn subnet_pair(network: const u8[:], subnet: const u8[:], size: i64, reading: bo
     local.bytes[size - 1] &= 254;
     return true;
 }
-fn subnet_valid(s: const SubnetFile&) -> bool {
+inline fn subnet_valid(s: const SubnetFile&) -> bool {
     if s.network4.len == 0 && s.network6.len == 0 { return false; }
     if (s.network4.len == 0) != (s.subnet4.len == 0) || (s.network6.len == 0) != (s.subnet6.len == 0) { return false; }
     return s.mtu >= (if s.network6.len > 0 { 1280 } else { 68 }) && s.mtu <= 65535;

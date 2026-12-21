@@ -6,8 +6,8 @@ import os;
 struct Entry { key: u8[..127] = "", value: u8[..255] = "", layer: i64 = 0, line: i64 = 0 }
 struct Config { items: Entry[128] = [Entry { .. }; 128], n: i64 = 0, last: i64 = -1 }
 struct Error { line: i64 = 0, key: u8[..127] = "" }
-fn dotenv_diagnostic(err: Error&) -> u8[>..] { return str("line ", err.line, " key ", err.key); }
-fn find_key(cfg: Config&, name: const u8[:]) -> i64 {
+inline fn dotenv_diagnostic(err: Error&) -> u8[>..] { return str("line ", err.line, " key ", err.key); }
+inline fn find_key(cfg: Config&, name: const u8[:]) -> i64 {
     for i in cfg.n { if cfg.items[i].key[..] == name { return i; } } return -1;
 }
 fn valid_name(s: const u8[:]) -> bool {

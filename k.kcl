@@ -1,6 +1,6 @@
 package {
     name = "container_network"
-    version = "0.2.1"
+    version = "0.2.2"
     license = "MIT"
     edition = "2026"
     description = "K0972 K 网络连接描述 (开发与运维 / 容器与镜像)"
@@ -16,6 +16,7 @@ tasks {
     check = "k check --locked"
     test = "k test --offline --locked"
     verify = "k verify"
-    build = "k build --offline --locked"
-    ci = ["k audit", "k check --locked", "k test --offline --locked", "k verify", "k build --offline --locked", "k publish --dry-run"]
+    build = "k build -O3 --lto --cpu=native --offline --locked"
+    bench = "k test --build -O3 --offline --locked"
+    ci = ["k audit", "k check --locked", "k test --offline --locked", "k verify", "k build -O3 --lto --cpu=native --offline --locked", "k publish --dry-run"]
 }

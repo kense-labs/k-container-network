@@ -3,7 +3,7 @@ namespace cni_atomic;
 import std;
 import os;
 
-fn atomic_diagnostic(path: const u8[:], data: const u8[:], limit: i64) -> const u8[:] {
+inline fn atomic_diagnostic(path: const u8[:], data: const u8[:], limit: i64) -> const u8[:] {
     if path.len == 0 || contains(path, 0) { return "invalid path"; }
     if data.len > limit { return "byte limit exceeded"; }
     if stat_kind(path, false) > 1 { return "not a regular file"; }
